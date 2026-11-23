@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Car Finder · Admin</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<main id="login-view" class="login-shell" hidden>
+  <section class="login-card">
+    <div class="brand"><span class="brand-mark">C<span>F</span></span><span>Car Finder<small>ADMIN CONSOLE</small></span></div>
+    <div class="login-copy"><p class="eyebrow">WELCOME BACK</p><h1>Your operations,<br><em>in one place.</em></h1><p>Sign in to manage your customers, payments and conversations.</p></div>
+    <form id="login-form" class="stack">
+      <label>Username<input name="username" autocomplete="username" required></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="button primary" type="submit">Sign in <span>↗</span></button>
+      <p id="login-error" class="error" role="alert"></p>
+    </form>
+  </section>
+  <div class="login-footer">CAR FINDER <span>OPERATIONS / 01</span></div>
+</main>
+
+<div id="app-view" class="app-shell" hidden>
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark">C<span>F</span></span><span>Car Finder<small>ADMIN CONSOLE</small></span></div>
+    <div class="nav-caption">WORKSPACE</div>
+    <nav aria-label="Admin navigation">
+      <button class="nav-item active" data-view="overview"><span class="nav-icon">◫</span> Overview</button>
+      <button class="nav-item" data-view="users"><span class="nav-icon">◉</span> Customers <span id="nav-users" class="nav-count"></span></button>
+      <button class="nav-item" data-view="usage"><span class="nav-icon">◷</span> Search usage</button>
+      <button class="nav-item" data-view="payments"><span class="nav-icon">↗</span> Payments <span id="nav-payments" class="nav-count alert-count"></span></button>
+      <button class="nav-item" data-view="inbox"><span class="nav-icon">▤</span> Inbox <span id="nav-inbox" class="nav-count alert-count"></span></button>
+      <button class="nav-item" data-view="logs"><span class="nav-icon">≡</span> Application logs</button>
+      <button class="nav-item" data-view="models"><span class="nav-icon">✳</span> Agent models</button>
+      <button class="nav-item" data-view="settings"><span class="nav-icon">⚙</span> Payment settings</button>
+    </nav>
+    <div class="sidebar-bottom"><div class="sidebar-note"><span>●</span><div><strong id="sidebar-payment-method">Bank transfer</strong><small id="sidebar-payment-detail">Payments require verification</small></div></div><button id="logout" class="logout">Sign out ↗</button></div>
+  </aside>
+  <main class="workspace">
+    <header class="topbar"><span>CAR FINDER <span class="separator">/</span> <span id="breadcrumb">OVERVIEW</span></span><div class="top-actions"><span id="date-label"></span><button id="refresh" class="icon-button" aria-label="Refresh">↻</button><button id="logout-top" class="text-button">Sign out</button></div></header>
+    <div class="content">
+      <section id="view-overview" class="view">
+        <div class="page-heading"><div><p class="eyebrow">YOUR BUSINESS AT A GLANCE</p><h1>Good to see you<span class="accent">.</span></h1><p>Keep track of usage and what needs your attention.</p></div><span class="period-label">ALL-TIME DATA <span>↗</span></span></div>
+        <div id="overview-alerts" class="attention" hidden></div>
+        <div class="metrics" id="metrics"></div>
+        <div class="overview-grid">
+          <section class="panel"><div class="panel-heading"><div><p class="eyebrow">USAGE BREAKDOWN</p><h2>Token consumption</h2></div><span class="panel-symbol">↗</span></div><div id="usage-detail" class="usage-detail"></div><p class="footnote">Provider usage recorded by the app. Costs are estimates; unpriced runs are excluded.</p></section>
+          <section class="panel"><div class="panel-heading"><div><p class="eyebrow">NEEDS YOUR ATTENTION</p><h2>Operations queue</h2></div><span class="panel-symbol">✳</span></div><div id="queue-detail" class="queue-detail"></div></section>
+        </div>
+        <section class="panel top-users"><div class="panel-heading"><div><p class="eyebrow">CUSTOMER ACTIVITY</p><h2>Top token usage</h2><p class="muted">Lifetime totals by customer, including scheduled searches.</p></div><button class="text-button" data-view="users">All customers →</button></div><div id="top-users"></div></section>
+      </section>
+
+      <section id="view-users" class="view" hidden>
+        <div class="page-heading"><div><p class="eyebrow">PEOPLE &amp; ACCESS</p><h1>Customers<span class="accent">.</span></h1><p>Review usage, manage plans and contact customers.</p></div></div>
+        <div class="panel"><div class="table-toolbar"><div><h2>All customers</h2><p id="customer-count" class="muted"></p></div><input id="user-search" class="search" placeholder="Search name, email or ID" aria-label="Search customers"></div><div class="table-wrap"><table><thead><tr><th>Customer</th><th>Channel</th><th>Plan</th><th>Total tokens</th><th>Est. cost</th><th>Status</th><th></th></tr></thead><tbody id="users-table"></tbody></table></div></div>
+      </section>
+
+      <section id="view-usage" class="view" hidden>
+        <div class="page-heading"><div><p class="eyebrow">TOKENS &amp; COST</p><h1>Search usage<span class="accent">.</span></h1><p>See each customer's manual searches, scheduled runs and schedule setup separately.</p></div></div>
+        <div class="panel"><div class="table-toolbar"><div><h2>Usage by agent and model</h2><p class="muted">Lifetime usage recorded since agent-level tracking was introduced. Earlier usage remains in the search totals below.</p></div></div><div class="table-wrap"><table><thead><tr><th>Agent</th><th>Model</th><th>Responses</th><th>Tokens</th><th>Web searches</th><th>Est. cost</th></tr></thead><tbody id="agent-usage-table"></tbody></table></div></div>
+        <div class="panel"><div class="table-toolbar"><div><h2>Usage by search</h2><p class="muted">Showing the latest 500 groups. Older records without search details are marked as earlier usage.</p></div><label class="sr-only" for="usage-filter">Filter search usage</label><select id="usage-filter" class="search"><option value="all">All usage</option><option value="manual">Manual searches</option><option value="scheduled">Scheduled runs</option><option value="setup">Schedule setup</option><option value="earlier">Earlier ungrouped usage</option></select></div><div class="table-wrap"><table><thead><tr><th>Customer</th><th>Search</th><th>Type</th><th>Tokens</th><th>Est. cost</th><th>Last activity</th></tr></thead><tbody id="usage-table"></tbody></table></div></div>
+      </section>
+
+      <section id="view-payments" class="view" hidden>
+        <div class="page-heading"><div><p class="eyebrow">CUSTOMER PAYMENTS</p><h1>Payments<span class="accent">.</span></h1><p>Verify bank transfers against your statement. Telegram Stars activate plans automatically.</p></div></div>
+        <div class="panel"><div class="table-toolbar"><div><h2>Payment history</h2><p class="muted">Payments needing attention appear first.</p></div><span class="legend-dot">BANK &amp; STARS</span></div><div class="table-wrap"><table><thead><tr><th>Reference / customer</th><th>Plan</th><th>Expected</th><th>Paid / reported</th><th>Status</th><th>Action</th></tr></thead><tbody id="payments-table"></tbody></table></div></div>
+      </section>
+
+      <section id="view-inbox" class="view" hidden>
+        <div class="page-heading"><div><p class="eyebrow">CUSTOMER SUPPORT</p><h1>Inbox<span class="accent">.</span></h1><p>Messages from customers, with a direct line back to them.</p></div></div>
+        <div class="panel"><div class="panel-heading"><div><h2>Conversations</h2><p class="muted">Select a message to open the customer's conversation.</p></div></div><div id="inbox-list" class="inbox-list"></div></div>
+      </section>
+
+      <section id="view-logs" class="view" hidden>
+        <div class="page-heading"><div><p class="eyebrow">SYSTEM ACTIVITY</p><h1>Application logs<span class="accent">.</span></h1><p>Follow searches and troubleshoot activity across the bot, website and admin.</p></div></div>
+        <div class="panel log-settings"><div><h2>System-wide log level</h2><p class="muted">TRACE records the most detail. Changes apply to all services within a few seconds. Logs are kept for 30 days.</p></div><form id="log-level-form" class="log-level-form"><label for="log-level">Record level</label><select id="log-level"><option value="TRACE">TRACE — everything</option><option value="DEBUG">DEBUG — detailed steps</option><option value="INFO">INFO — normal activity</option><option value="WARNING">WARNING — warnings and errors</option><option value="ERROR">ERROR — errors only</option><option value="CRITICAL">CRITICAL — critical errors only</option></select><button class="button primary" type="submit">Save level</button></form></div>
+        <div class="panel log-panel"><div class="table-toolbar"><div><h2>Log entries</h2><p class="muted">Times are displayed in your browser's time zone. Expand a row for intermediate results.</p></div></div>
+          <form id="log-filter-form" class="log-filters">
+            <label>Application<select id="log-service"><option value="bot">Bot</option><option value="website">Website</option><option value="admin">Admin</option><option value="all">All applications</option></select></label>
+            <label>Level<select id="log-filter-level"><option value="">All levels</option><option>TRACE</option><option>DEBUG</option><option>INFO</option><option>WARNING</option><option>ERROR</option><option>CRITICAL</option></select></label>
+            <label>Search<input id="log-text" maxlength="200" placeholder="Message or detail"></label>
+            <label>Request ID<input id="log-request-id" maxlength="100" placeholder="telegram:123"></label>
+            <label>Customer ID<input id="log-user-id" inputmode="numeric" placeholder="Customer ID"></label>
+            <label>From<input id="log-start" type="datetime-local"></label>
+            <label>To<input id="log-end" type="datetime-local"></label>
+            <div class="log-filter-actions"><button class="button primary" type="submit">Apply filters</button><button id="log-clear" class="button secondary" type="button">Clear</button></div>
+          </form>
+          <p id="log-status" class="muted" role="status"></p>
+          <div class="table-wrap"><table class="logs-table"><thead><tr><th>Time</th><th>Application</th><th>Level</th><th>Event</th><th>Request / customer</th></tr></thead><tbody id="logs-table"></tbody></table></div>
+          <div class="button-row log-pagination"><button id="log-newer" class="button secondary" type="button" disabled>← Newer</button><button id="log-older" class="button secondary" type="button" disabled>Older →</button></div>
+        </div>
+      </section>
+
+      <section id="view-models" class="view" hidden>
+        <div class="page-heading"><div><p class="eyebrow">AI COST &amp; QUALITY</p><h1>Agent models<span class="accent">.</span></h1><p>Choose the model each agent uses for Telegram, the website and scheduled searches.</p></div></div>
+        <div class="panel"><div class="panel-heading"><div><h2>Model assignments</h2><p class="muted">Changes apply to new requests immediately. Searches already running finish with their original models.</p><p class="muted">Dropdown prices are standard input / output rates per million tokens; web searches are billed separately. Models must be available to your OpenAI API key.</p></div></div>
+          <p id="model-settings-status" class="muted" role="status">Loading model settings…</p>
+          <button id="model-settings-retry" class="button secondary" type="button" hidden>Retry</button>
+          <form id="model-settings-form" hidden><div id="model-settings-list" class="model-settings-grid"></div><button class="button primary" type="submit">Save model choices ↗</button></form>
+        </div>
+      </section>
+
+      <section id="view-settings" class="view" hidden>
+        <div class="page-heading"><div><p class="eyebrow">HOW CUSTOMERS PAY</p><h1>Payment settings<span class="accent">.</span></h1><p>Choose one payment method. Existing payment records and bank details are kept when you switch.</p></div></div>
+        <div id="settings-loading" class="panel"><p id="settings-status" class="muted" role="status">Loading payment settings…</p><button id="settings-retry" class="button secondary" type="button" hidden>Retry</button></div>
+        <form id="settings-form" class="settings-grid" hidden>
+          <section class="panel"><p class="eyebrow">PAYMENT METHOD</p><h2>Choose how customers pay</h2><p class="muted form-intro">Bank transfers require your verification. Stars payments activate plans automatically.</p><label>Active method<select name="payment_method"><option value="bank">Bank transfer</option><option value="stars">Telegram Stars</option></select></label><h2>Bank accounts</h2><p class="muted form-intro">Enter the bank, account name and account number. Include SWIFT or routing details for USD if needed.</p><label>NGN account<textarea name="ngn_bank" rows="6" placeholder="Bank name&#10;Account name&#10;Account number"></textarea></label><label>USD account<textarea name="usd_bank" rows="6" placeholder="Bank name&#10;Account name&#10;Account number&#10;SWIFT / routing details"></textarea></label></section>
+          <section class="panel"><p class="eyebrow">BANK TRANSFER PRICING</p><h2>NGN prices</h2><div id="ngn-prices"></div><h2>USD prices</h2><p class="muted form-intro">Initially calculated at ₦1,250 per USD. Leave a price blank to disable USD transfers for that plan.</p><label>Tier 1 · weekly <span class="input-prefix">$</span><input name="usd_tier1_weekly" inputmode="decimal" placeholder="0.00"></label><label>Tier 1 · monthly <span class="input-prefix">$</span><input name="usd_tier1_monthly" inputmode="decimal" placeholder="0.00"></label><label>Tier 2 · monthly <span class="input-prefix">$</span><input name="usd_tier2_monthly" inputmode="decimal" placeholder="0.00"></label><label>Tier 3 · monthly <span class="input-prefix">$</span><input name="usd_tier3_monthly" inputmode="decimal" placeholder="0.00"></label><p class="eyebrow">TELEGRAM STARS PRICING</p><div id="star-prices"></div><button class="button primary" type="submit">Save payment settings ↗</button></section>
+        </form>
+      </section>
+    </div>
+  </main>
+</div>
+
+<dialog id="user-dialog">
+  <div class="dialog-head"><div><p class="eyebrow">CUSTOMER PROFILE</p><h2 id="dialog-name"></h2><p id="dialog-meta" class="muted"></p></div><button id="close-dialog" class="icon-button" aria-label="Close">×</button></div>
+  <div id="dialog-status"></div>
+  <div class="dialog-grid"><section><h3>Customer name</h3><label>Full name<input id="customer-name" maxlength="200"></label><button id="save-customer-name" class="button secondary">Save name</button></section><section><h3>Plan &amp; access</h3><p class="muted">Granting access doesn't record a payment.</p><label>Plan<select id="grant-plan"><option value="free">Free</option><option value="tier1_weekly">Tier 1 weekly</option><option value="tier1_monthly">Tier 1 monthly</option><option value="tier2_monthly">Tier 2 monthly</option><option value="tier3_monthly">Tier 3 monthly</option></select></label><div class="button-row"><button id="grant-button" class="button primary">Grant plan</button><button id="block-button" class="button secondary"></button></div></section></div>
+  <section class="thread"><h3>Search usage</h3><p class="muted">A new search starts with /new. Scheduled runs and their setup are shown separately; earlier usage may not have search details.</p><div class="table-wrap"><table><thead><tr><th>Search</th><th>Type</th><th>Tokens</th><th>Est. cost</th><th>Last activity</th></tr></thead><tbody id="customer-usage-table"></tbody></table></div></section>
+  <section class="thread"><h3>Send a message</h3><p class="muted">Delivered to the customer's chat.</p><label class="sr-only" for="message-text">Message</label><textarea id="message-text" rows="4" maxlength="3900" placeholder="Write your message…"></textarea><button id="send-message" class="button primary">Send message ↗</button></section>
+  <section class="thread"><h3>Conversation</h3><div id="dialog-messages"></div></section>
+</dialog>
+<div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

@@ -1,0 +1,10 @@
+[
+  {
+    "make": "Mercedes-Benz",
+    "model": "GLE 450",
+    "year": 2023,
+    "price_ngn": 82000000,
+    "mileage_km": 42000,
+    "source_url": "https://example.com/cars/2"
+  }
+]

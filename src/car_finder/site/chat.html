@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f5f8f3">
+  <title>Chat with WeSabiCars</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="stylesheet" href="/assets/site.css">
+  <script src="/assets/chat.js" defer></script>
+</head>
+<body class="chat-page">
+  <div class="chat-shell">
+    <header class="chat-header"><a class="wordmark chat-wordmark" href="/" aria-label="WeSabiCars home"><img class="brand-symbol" src="/assets/favicon.svg" alt=""><span>we<span class="brand-sabi">sabi</span>cars</span></a><div class="chat-header-actions"><span class="chat-online"><span></span> Your car-finding companion</span><a class="quiet-button chat-contact" href="/contact?from=chat">Contact us</a><button class="quiet-button" id="commands" type="button" hidden>Commands</button><button class="quiet-button" id="new-search" type="button" hidden>New search</button></div></header>
+    <main class="conversation" id="conversation" aria-label="Chat messages" aria-live="polite" aria-relevant="additions">
+      <div class="chat-content" id="chat-content">
+        <div class="chat-intro" id="chat-intro"><span class="chat-intro-icon">✳</span><p class="chat-kicker">LET'S GET YOU MOVING</p><h1>What are we<br><em>looking for?</em></h1><p>Tell me about your ideal car. The more you share, the better I can help.</p><div class="suggestions"><button type="button" data-prompt="Find a Toyota Prado in Lagos">Find a Toyota Prado</button><button type="button" data-prompt="Find a used Mercedes GLE 450 in Lagos under ₦90 million">A GLE under ₦90m</button><button type="button" data-prompt="Find a reliable used SUV in Lagos">Explore used SUVs</button></div></div>
+        <div id="messages" class="messages"></div>
+        <div class="typing" id="typing" hidden><img class="assistant-avatar" src="/assets/favicon.svg" alt=""><div><i></i><i></i><i></i><span class="sr-only">WeSabiCars is thinking</span></div></div>
+      </div>
+    </main>
+    <div class="chat-composer"><div class="chat-composer-inner"><p id="chat-error" class="chat-error" role="alert" hidden></p><p id="chat-status" class="chat-status" role="status" hidden></p><form id="message-form" class="composer-form"><label class="sr-only" for="message-input">Your message</label><textarea id="message-input" rows="1" maxlength="3000" placeholder="Describe the car you're looking for…" disabled></textarea><button type="submit" class="send-button" aria-label="Send message" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button></form><p>WeSabiCars can make mistakes. Verify listing details with the seller.</p></div></div>
+  </div>
+  <dialog class="commands-dialog" id="commands-dialog" aria-labelledby="commands-title">
+    <div class="commands-heading"><div><span class="eyebrow">HERE WHEN YOU NEED IT</span><h2 id="commands-title">More ways to use your chat.</h2></div><button class="quiet-button" id="close-commands" type="button" aria-label="Close commands">Close</button></div>
+    <p>Choose a command to add it to your message.</p>
+    <div class="command-list">
+      <button type="button" data-command="/locations"><strong>/locations</strong><span>Manage saved search locations</span></button>
+      <button type="button" data-command="/sites"><strong>/sites</strong><span>Manage saved search websites</span></button>
+      <button type="button" data-command="/plans"><strong>/plans</strong><span>See plans and allowances</span></button>
+      <button type="button" data-command="/pay"><strong>/pay</strong><span>Get payment details</span></button>
+      <button type="button" data-command="/paid "><strong>/paid</strong><span>Report a transfer</span></button>
+      <button type="button" data-command="/vin "><strong>/vin</strong><span>Check a vehicle's history</span></button>
+      <button type="button" data-command="/schedule"><strong>/schedule</strong><span>Set up a daily search</span></button>
+      <button type="button" data-command="/schedules"><strong>/schedules</strong><span>See scheduled searches</span></button>
+      <button type="button" data-command="/profile"><strong>/profile</strong><span>View your account</span></button>
+      <button type="button" data-command="/editprofile"><strong>/editprofile</strong><span>Update name or email</span></button>
+      <button type="button" data-command="/admin "><strong>/admin</strong><span>Message the administrator</span></button>
+      <button type="button" data-command="/help"><strong>/help</strong><span>See all commands and examples</span></button>
+    </div>
+    <button class="quiet-button command-signout" id="sign-out" type="button" hidden>Sign out</button>
+  </dialog>
+  <div class="registration-backdrop" id="registration" hidden><section class="registration-card" role="dialog" aria-modal="true" aria-labelledby="registration-title">
+    <span class="registration-icon">✳</span><span class="eyebrow">FIRST, THE INTRODUCTIONS</span>
+    <h2 id="registration-title">Let's make this <em>personal.</em></h2>
+    <p id="registration-copy">Enter your email to sign in or create an account. We'll send you a code.</p>
+    <form id="registration-form">
+      <div id="email-details"><div id="name-field"><label for="name">Your name <span>optional</span></label><input id="name" name="name" autocomplete="name" maxlength="200" placeholder="What should we call you?"></div>
+      <label for="email">Email address <span>required</span></label><input id="email" name="email" type="email" autocomplete="email" maxlength="254" required placeholder="you@example.com"></div>
+      <div id="code-field" hidden><label for="email-code">Six-digit code</label><input id="email-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="000000" disabled></div>
+      <p id="registration-error" class="chat-error" role="alert" hidden></p><button class="button button-dark registration-submit" id="registration-submit" type="submit">Send my code</button>
+    </form>
+    <p class="registration-note" id="registration-note">Already use WeSabiCars on Telegram? Enter the same email to share your plan.</p>
+    <p class="registration-note" id="code-actions" hidden><button class="inline-button" id="resend-code" type="button">Resend code</button> · <button class="inline-button" id="change-email" type="button">Change email</button></p>
+    <p class="registration-note">Need a hand? <a class="inline-button" href="/contact?from=chat">Contact us</a>.</p>
+  </section></div>
+</body>
+</html>

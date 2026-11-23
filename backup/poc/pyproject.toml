@@ -1,0 +1,19 @@
+[project]
+name = "car-finder"
+version = "0.1.0"
+description = "Search car listings from live websites or local files"
+readme = "README.md"
+authors = [
+    { name = "Akintayo A. Olusegun", email = "akintayo.segun@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "openai>=3.55.0",
+]
+
+[project.scripts]
+car-finder = "car_finder.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"

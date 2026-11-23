@@ -1,0 +1,21 @@
+[Unit]
+Description=Nextline car-finder bot and background worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=drawback-admin
+WorkingDirectory=/opt/nextline/app
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 CAR_FINDER_REQUIRE_MYSQL=true
+EnvironmentFile=/etc/nextline/nextline.env
+ExecStart=/opt/nextline/venv/bin/car-finder
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

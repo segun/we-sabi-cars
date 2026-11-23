@@ -1,0 +1,14 @@
+[Unit]
+Description=Import a stopped Nextline SQLite database into empty MySQL tables
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=drawback-admin
+WorkingDirectory=/opt/nextline/app
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 CAR_FINDER_REQUIRE_MYSQL=true
+EnvironmentFile=/etc/nextline/nextline.env
+ExecStart=/opt/nextline/venv/bin/python -m car_finder.migrate --source /opt/nextline/migration/car-finder.sqlite3
+NoNewPrivileges=true
+UMask=0077

@@ -1,0 +1,38 @@
+[sudo] password for drawback-admin: 
+2026/11/21 16:20:21 [warn] 338311#338311: protocol options redefined for [::]:443 in /etc/nginx/sites-enabled/drawback.chat.conf:70
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+2026/11/21 16:20:21 [warn] 338318#338318: protocol options redefined for [::]:443 in /etc/nginx/sites-enabled/drawback.chat.conf:70
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+Saving debug log to /var/log/letsencrypt/letsencrypt.log
+Requesting a certificate for nextline.chat
+
+Successfully received certificate.
+Certificate is saved at: /etc/letsencrypt/live/nextline.chat/fullchain.pem
+Key is saved at:         /etc/letsencrypt/live/nextline.chat/privkey.pem
+This certificate expires on 2027-02-19.
+These files will be updated when the certificate renews.
+Certbot has set up a scheduled task to automatically renew this certificate in the background.
+
+- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+If you like Certbot, please consider supporting our work by:
+ * Donating to ISRG / Let's Encrypt:   https://letsencrypt.org/donate
+ * Donating to EFF:                    https://eff.org/donate-le
+- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+2026/11/21 16:20:32 [warn] 338373#338373: protocol options redefined for [::]:443 in /etc/nginx/sites-enabled/drawback.chat.conf:70
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+
+nextline.chat has been configured with HTTPS and a proxy to 127.0.0.1:8000.
+The application must be running on that port for the website to load.
+Origin HTTP status: 503
+curl: (60) SSL: no alternative certificate subject name matches target host name 'nextline.chat'
+More details here: https://curl.se/docs/sslcerts.html
+
+curl failed to verify the legitimacy of the server and therefore could not
+establish a secure connection to it. To learn more about this situation and
+how to fix it, please visit the web page mentioned above.
+Origin HTTPS status: 000
+Public HTTPS status: 502
+Connection to 178.105.142.165 closed.

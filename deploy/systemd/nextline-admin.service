@@ -1,0 +1,19 @@
+[Unit]
+Description=Nextline administration website
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=drawback-admin
+WorkingDirectory=/opt/nextline/app
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 CAR_FINDER_REQUIRE_MYSQL=true ADMIN_HOST=127.0.0.1 ADMIN_PORT=8082
+EnvironmentFile=/etc/nextline/nextline.env
+ExecStart=/opt/nextline/venv/bin/car-finder-admin-web
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

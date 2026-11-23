@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#102d24">
+  <meta name="description" content="Send feedback or get help from the WeSabiCars team.">
+  <title>Contact us — WeSabiCars</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="stylesheet" href="/assets/site.css">
+  <script src="/assets/contact.js" defer></script>
+</head>
+<body class="contact-page">
+  <header class="site-header wrap contact-header">
+    <a class="wordmark" href="/" aria-label="WeSabiCars home"><img class="brand-symbol" src="/assets/favicon.svg" alt=""><span>we<span class="brand-sabi">sabi</span>cars<small>YOUR CAR FINDING COMPANION</small></span></a>
+    <a class="contact-back" id="contact-back" href="/">← Back to home</a>
+  </header>
+  <main class="wrap contact-layout">
+    <section class="contact-intro reveal" aria-labelledby="contact-heading">
+      <span class="eyebrow"><span class="eyebrow-dot"></span> WE'RE HERE TO LISTEN</span>
+      <h1 id="contact-heading">Let's make this<br><em>better together.</em></h1>
+      <p>Have feedback, a question, or something that isn't working? Tell us what's on your mind and we'll get back to you by email.</p>
+      <div class="contact-note"><span class="contact-note-icon" aria-hidden="true">✳</span><div><strong>A real person is listening.</strong><p>Your feedback helps us make the road ahead a little smoother.</p></div></div>
+      <p class="contact-alternative">Prefer email? <a href="mailto:support@nextline.chat">support@nextline.chat</a></p>
+    </section>
+    <section class="contact-form-card reveal" aria-labelledby="contact-form-heading">
+      <div class="contact-form-heading"><div><span class="eyebrow">TALK TO US</span><h2 id="contact-form-heading">Send us a message.</h2></div><span aria-hidden="true">↗</span></div>
+      <p>Share the details below. Both fields are required.</p>
+      <form id="contact-form" action="/api/contact" method="post">
+        <label for="contact-email">Your email address</label>
+        <input id="contact-email" name="email" type="email" autocomplete="email" placeholder="you@example.com" maxlength="254" required>
+        <label for="contact-message">Your feedback or complaint</label>
+        <textarea id="contact-message" name="message" rows="7" minlength="3" maxlength="3000" placeholder="Tell us how we can help…" required></textarea>
+        <p class="contact-form-hint">We'll use your email to reply to your message.</p>
+        <p class="contact-feedback" id="contact-feedback" role="status" aria-live="polite" hidden></p>
+        <button class="button button-dark contact-submit" id="contact-submit" type="submit">Send message <span aria-hidden="true">↗</span></button>
+      </form>
+    </section>
+  </main>
+  <footer class="site-footer wrap contact-footer"><a class="footer-logo" href="/">wesabicars<span>.</span></a><p>Finding your next car should feel good.</p><span>MADE FOR THE ROAD AHEAD</span></footer>
+</body>
+</html>

@@ -1,0 +1,23 @@
+[project]
+name = "car-finder"
+version = "0.2.0"
+description = "An agent-powered car finder for Telegram and the web"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx2>=2.12,<3",
+    "openai-agents>=0.24,<0.25",
+    "pydantic>=2.12,<3",
+    "pymysql[rsa]>=1.2,<2",
+    "python-dotenv>=1,<2",
+    "tzdata>=2025.2",
+]
+
+[project.scripts]
+car-finder = "car_finder.main:main"
+car-finder-admin = "car_finder.admin:main"
+car-finder-admin-web = "car_finder.admin_web:main"
+car-finder-website = "car_finder.website:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
