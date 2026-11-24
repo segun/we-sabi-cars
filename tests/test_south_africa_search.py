@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 import uuid
+from unittest.mock import AsyncMock, patch
 
 from car_finder.accounts import Accounts
 from car_finder.agent import CarFinderAgent, ListingLocation, ListingLocations, SearchAnswer, _valid_listings
@@ -120,7 +121,7 @@ class SouthAfricanConversationTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(task, return_exceptions=True)
                 inbox.close()
 
-    async def test_photo_search_is_localized_without_losing_image_search(self):
+    async def test_photo_search_is_localized_and_extracts_verified_listing_links(self):
         with TemporaryDirectory() as directory:
             finder = CarFinderAgent(str(Path(directory) / "test.db"), "test")
             interpreted = SearchInterpretation(intent="new_search", make="Toyota", model="Prius",
@@ -128,16 +129,24 @@ class SouthAfricanConversationTests(unittest.IsolatedAsyncioTestCase):
                 site_action="unspecified", sites=[])
             finder.criteria_agent.model = ScriptedModel([(interpreted, [], [])])
             url = "https://www.autotrader.co.za/car-for-sale/toyota/prius/hybrid/28231436"
-            answer = SearchAnswer(kind="results", message="", listings=[candidate(url, "Durban Central")])
+            wrong = "https://jiji.ng/lagos/cars/wrong-location"
+            answer = SearchAnswer(kind="results", message="", listings=[
+                candidate(url, "Durban Central"), candidate(wrong, "Lagos, Nigeria")])
             none = SearchAnswer(kind="no_results", message="", listings=[])
-            finder.photo_agent.model = search = ScriptedModel([(answer, [url], []), (none, [], []), (none, [], [])])
-            checked = ListingLocations(locations=[ListingLocation(url=url, location="Durban Central")])
-            finder.location_agent.model = ScriptedModel([(checked, [url], [url])])
-            result = await finder.run(42, 42, "Find a Toyota Prius in South Africa", photos=True, session_key="daily")
+            finder.photo_agent.model = search = ScriptedModel([(answer, [url, wrong], []), (none, [], []), (none, [], [])])
+            checked = ListingLocations(locations=[ListingLocation(url=url, location="Durban Central"),
+                                                  ListingLocation(url=wrong, location="Lagos, Nigeria")])
+            finder.location_agent.model = ScriptedModel([(checked, [url, wrong], [url, wrong])])
+            photo = {"url": "https://images.example/prius.jpg", "caption": "2022 Toyota RAV4\n" + url}
+            with patch("car_finder.agent.ListingPhotoExtractor") as extractor:
+                extractor.return_value.extract = AsyncMock(return_value=[photo])
+                result = await finder.run(42, 42, "Find a Toyota Prius in South Africa", photos=True, session_key="daily")
+                extractor.return_value.extract.assert_awaited_once_with([("2022 Toyota RAV4", url)])
             self.assertEqual(result.result_count, 1)
+            self.assertEqual(result.photos, [photo])
             self.assertEqual(search.tool_snapshots[0][0].user_location,
                              {"type": "approximate", "country": "ZA"})
-            self.assertIn("image", search.tool_snapshots[0][0].search_content_types)
+            self.assertIsNone(search.tool_snapshots[0][0].search_content_types)
 
     async def test_retry_recovers_location_from_a_conversation_already_corrupted_by_old_code(self):
         with TemporaryDirectory() as directory:

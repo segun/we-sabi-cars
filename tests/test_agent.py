@@ -16,7 +16,7 @@ from openai.types.responses.response_output_message import ResponseOutputMessage
 from openai.types.responses.response_output_text import ResponseOutputText
 
 from car_finder.agent import (CarFinderAgent, Listing, ListingLocation, ListingLocations, ScheduleInterpretation, SearchAnswer,
-                              listing_photos, render_answer)
+                              render_answer)
 from car_finder.accounts import Accounts
 from car_finder.app_logging import TRACE, LogStore, SharedLogHandler, reset_log_context, set_log_context
 from car_finder.analytics import Analytics
@@ -324,19 +324,6 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         text = render_answer(answer, [response])
         self.assertIn(URL, text)
         self.assertNotIn("Source was consulted", text)
-
-    def test_photo_must_come_from_the_same_sourced_listing(self):
-        answer = SearchAnswer(kind="results", message="Found it", listings=[listing()])
-        response = {"output": [{"type": "web_search_call", "action": {
-            "type": "search", "sources": [{"url": URL}],
-        }, "results": [
-            {"type": "image_result", "source_website_url": "https://other.example/car", "image_url": "https://cdn.example/wrong.jpg"},
-            {"type": "image_result", "source_website_url": URL, "image_url": "http://127.0.0.1/private"},
-            {"type": "image_result", "source_website_url": URL, "image_url": "https://cdn.example/right.jpg"},
-        ]}]}
-        photos = listing_photos(answer, [response])
-        self.assertEqual(len(photos), 1)
-        self.assertEqual(photos[0]["url"], "https://cdn.example/right.jpg")
 
     def test_image_results_are_not_replayed_as_unsupported_input(self):
         item = {"type": "web_search_call", "id": "one", "results": [{"type": "image_result"}]}

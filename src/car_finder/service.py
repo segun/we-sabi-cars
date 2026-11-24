@@ -538,6 +538,10 @@ class ConversationService:
             "command": command if command.startswith("/") and re.fullmatch(r"/[a-z_]{1,32}", command) else None}})
         account, created = (self.accounts.get_or_create_with_status(user_id, chat_id, update_id=update.get("update_id"))
                             if self.accounts else (None, False))
+        if account and channel == "telegram" and command == "/start":
+            parts = text.split(maxsplit=1)
+            if len(parts) == 2 and parts[1].startswith("ad_"):
+                self.accounts.marketing.link(user_id, parts[1][3:])
         if account and self.otp:
             purpose = "website_profile" if channel == "website" else "telegram"
 
@@ -945,7 +949,7 @@ class ConversationService:
             answer_text = result.text
             if account.plan.listing_photos and result.result_count > len(result.photos):
                 missing = result.result_count - len(result.photos)
-                answer_text += f"\n\nPhotos were unavailable for {missing} listing(s)."
+                answer_text += f"\n\nI couldn't retrieve photos for {missing} listing(s)."
             return chat_id, Delivery(
                 _address(name, ("Scheduled search:\n" if scheduled else "") + answer_text), result.photos,
                 request_id if result.result_count else None,
@@ -1058,6 +1062,8 @@ async def worker(inbox: Inbox, service: ConversationService, bot: TelegramClient
                             sent = (delivery.listings if index == len(text_parts) - 1 else
                                     [item for item in delivery.listings if item.get("url", "") in content])
                             service.listing_history.record(details[1], sent)
+                            if sent and delivery.reservation_id and service.accounts:
+                                service.accounts.marketing.delivered_now(details[1], delivery.reservation_id, "telegram")
                     inbox.part_sent(work.update_id, index + 1)
                 service.finish_delivery(delivery, delivered=True)
                 inbox.finish(work.update_id)

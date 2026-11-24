@@ -11,7 +11,7 @@ AGENT_ROLES = (
     ("criteria", "Criteria interpreter"),
     ("conversation", "Conversation agent"),
     ("search", "Search agent"),
-    ("photo_search", "Photo search agent"),
+    ("photo_search", "Search agent for plans with photos"),
     ("location", "Location verifier"),
     ("schedule", "Schedule assistant"),
 )

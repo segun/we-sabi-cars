@@ -41,7 +41,7 @@ class ModelRoutingTests(unittest.TestCase):
                 self.assertFalse(agent.tools)
             for agent in (finder.agent, finder.photo_agent, finder.location_agent):
                 self.assertTrue(any(type(tool).__name__ == "WebSearchTool" for tool in agent.tools))
-            self.assertIn("image", finder.photo_agent.tools[0].search_content_types)
+            self.assertIsNone(finder.photo_agent.tools[0].search_content_types)
 
     def test_legacy_model_and_role_overrides_are_respected(self):
         env = {**ENV, "OPENAI_MODEL": "legacy-custom-model", "OPENAI_SEARCH_MODEL": "gpt-6.2-sol",

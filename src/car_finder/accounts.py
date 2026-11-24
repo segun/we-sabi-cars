@@ -9,6 +9,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from car_finder.database import Database
+from car_finder.marketing import Marketing
 from car_finder.plans import PLANS, Plan, active_plan, plan_expiry
 from car_finder.account_links import initialize_links, linked_counterpart, subscription_owner
 
@@ -52,6 +53,7 @@ class Accounts:
         self.db = database
         self.timezone = ZoneInfo(timezone_name)
         initialize_links(database)
+        self.marketing = Marketing(database, timezone_name)
         with self.db.transaction(write=True) as q:
             q.execute("""
                 CREATE TABLE IF NOT EXISTS customers (
@@ -138,6 +140,8 @@ class Accounts:
             if created and update_id is not None:
                 q.execute("INSERT INTO customer_registration_origins(user_id, first_update_id) VALUES (?, ?)",
                           (user_id, update_id))
+            if created:
+                self.marketing.candidate(q, user_id)
             q.execute("UPDATE customers SET chat_id=? WHERE user_id=?", (chat_id, user_id))
             row = q.execute("SELECT * FROM customers WHERE user_id=?", (user_id,)).fetchone()
             owner = subscription_owner(q, user_id)
@@ -256,13 +260,15 @@ class Accounts:
                 else:
                     candidate = q.execute("SELECT user_id FROM verified_telegram_emails WHERE email_key=?", (key,)).fetchone()
                 counterpart = candidate["user_id"] if candidate else None
+        note = None
         if counterpart is not None:
             try:
                 website_id, telegram_id = (user_id, counterpart) if channel == "website" else (counterpart, user_id)
                 self._link_verified_accounts(website_id, telegram_id)
             except ValueError as exc:
-                return str(exc)
-        return None
+                note = str(exc)
+        self.marketing.registration(user_id, channel)
+        return note
 
     def _link_verified_accounts(self, website_id: int, telegram_id: int) -> None:
         import uuid
@@ -564,6 +570,11 @@ class Accounts:
     def _finish_quota(self, request_id: str, table: str, *, delivered: bool) -> None:
         with self.db.transaction(write=True) as q:
             if delivered:
+                if table == "result_reservations":
+                    reservation = q.execute("SELECT user_id,status FROM result_reservations WHERE request_id=?" + self.db.for_update,
+                                            (request_id,)).fetchone()
+                    if reservation and reservation["status"] == "reserved":
+                        self.marketing.delivered(q, reservation["user_id"], request_id, "telegram")
                 q.execute(f"UPDATE {table} SET status='completed' WHERE request_id=?", (request_id,))
             else:
                 q.execute(f"DELETE FROM {table} WHERE request_id=? AND status='reserved'", (request_id,))

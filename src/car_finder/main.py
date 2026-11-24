@@ -16,6 +16,7 @@ from car_finder.database import Database
 from car_finder.email_otp import EmailOTP
 from car_finder.goodcar import GoodCarClient
 from car_finder.management import Management
+from car_finder.marketing_exports import MarketingExporter
 from car_finder.model_settings import AgentModelStore
 from car_finder.schedules import Schedules
 from car_finder.service import ConversationService, run_bot
@@ -63,10 +64,13 @@ async def _serve_with_database(settings: Settings, database: Database) -> None:
     service = ConversationService(agent, settings.allowed_user_ids, accounts, analytics, schedules, management, vin_checker,
                                   otp=EmailOTP.from_env(database), website_store=website_store,
                                   website_public_url=settings.website_public_url)
+    marketing_task = asyncio.create_task(MarketingExporter(database, settings.website_public_url).run())
     try:
         logging.getLogger(__name__).info("Car Finder is listening for Telegram messages")
         await run_bot(inbox, service, bot, settings.workers, schedules, website_store)
     finally:
+        marketing_task.cancel()
+        await asyncio.gather(marketing_task, return_exceptions=True)
         if vin_checker:
             await vin_checker.close()
         await bot.close()

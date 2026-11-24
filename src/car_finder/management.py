@@ -8,6 +8,7 @@ import secrets
 import uuid
 
 from car_finder.database import Database
+from car_finder.marketing import Marketing
 from car_finder.account_links import initialize_links, linked_counterpart, subscription_owner
 from car_finder.payment_options import DEFAULT_PAYMENT_METHOD, PAYMENT_METHODS, selected_payment_method
 from car_finder.plans import NGN_PER_USD, PLANS, PRICE_SCHEDULE_REVISION, active_plan, plan_expiry
@@ -33,6 +34,7 @@ class Management:
     def __init__(self, database: Database):
         self.db = database
         initialize_links(database)
+        self.marketing = Marketing(database)
         self.stars = StarsPayments(database)
         with database.transaction(write=True) as q:
             q.execute("""CREATE TABLE IF NOT EXISTS payment_settings (
@@ -219,6 +221,10 @@ class Management:
                                                             expiry.isoformat(), now.isoformat(), f"verified {row['reference']}"))
                 q.execute("INSERT INTO subscription_period_starts(change_id, starts_at) VALUES (?, ?)",
                           (change_id, start.isoformat()))
+                channel = q.execute("SELECT channel FROM customer_channels WHERE user_id=?", (row["user_id"],)).fetchone()
+                self.marketing.purchase(q, row["user_id"], "bank:" + row["reference"],
+                                        channel=channel["channel"] if channel else "telegram",
+                                        currency=row["currency"], amount=row["claimed_amount"])
             q.execute("UPDATE payment_requests SET status=?, reviewed_at=?, reviewed_by=? WHERE reference=?",
                       ("verified" if approve else "rejected", now.isoformat(), actor, row["reference"]))
             q.execute("INSERT INTO admin_actions(action_id, user_id, action, actor, details, created_at) VALUES (?, ?, ?, ?, ?, ?)",

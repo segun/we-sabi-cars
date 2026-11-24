@@ -27,6 +27,7 @@ from car_finder.config import Settings
 from car_finder.contact import ContactUnavailable, send_contact_feedback, validate_contact
 from car_finder.database import Database
 from car_finder.email_otp import EmailOTP
+from car_finder.marketing import Marketing
 from car_finder.plans import PLANS
 from car_finder.website_store import HandoffConflict, WebsiteStore, csrf_for
 
@@ -36,6 +37,7 @@ class WebsiteApplication:
                  otp: EmailOTP | None = None, contact_sender=None):
         self.accounts = Accounts(database, timezone_name)
         self.store = WebsiteStore(database)
+        self.marketing = Marketing(database, timezone_name)
         self.otp = otp or EmailOTP.from_env(database)
         self.contact_sender = contact_sender or send_contact_feedback
         self.secure_cookie = secure_cookie
@@ -74,7 +76,7 @@ class WebsiteHandler(BaseHTTPRequestHandler):
 
     def _reply(self, status: int, body: bytes, content_type: str = "application/json; charset=utf-8", *, cookie: str = ""):
         path = urlsplit(self.path).path
-        route = path if path in {"/api/plans", "/api/session", "/api/auth/start", "/api/auth/verify", "/api/auth/handoff", "/api/logout", "/api/messages", "/api/contact"} else "static or other"
+        route = path if path in {"/api/plans", "/api/session", "/api/auth/start", "/api/auth/verify", "/api/auth/handoff", "/api/logout", "/api/messages", "/api/contact", "/api/marketing/visit", "/api/marketing/link"} else "static or other"
         logging.getLogger(__name__).debug("Website request completed", extra={"details": {"method": self.command, "route": route, "status": int(status)}})
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -135,6 +137,7 @@ class WebsiteHandler(BaseHTTPRequestHandler):
                 "/contact": ("contact.html", "text/html; charset=utf-8"),
                 "/assets/site.css": ("site.css", "text/css; charset=utf-8"),
                 "/assets/home.js": ("home.js", "text/javascript; charset=utf-8"),
+                "/assets/marketing.js": ("marketing.js", "text/javascript; charset=utf-8"),
                 "/assets/chat.js": ("chat.js", "text/javascript; charset=utf-8"),
                 "/assets/contact.js": ("contact.js", "text/javascript; charset=utf-8"),
                 "/assets/brand.png": ("brand.png", "image/png"),
@@ -176,6 +179,26 @@ class WebsiteHandler(BaseHTTPRequestHandler):
         try:
             path, app = urlsplit(self.path).path, self.server.application
             address = self.client_address[0]
+            if path == "/api/marketing/visit":
+                if not app.allow(self._client_address(), "marketing-visit", 30):
+                    return self._json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Please wait a moment."})
+                body = self._body()
+                session = app.store.session(self._token())
+                if session and not app.accounts.email_verified(session["user_id"], session["email"]):
+                    session = None
+                app.marketing.visit(body, client_ip=self._client_address(),
+                                    user_agent=self.headers.get("User-Agent", ""),
+                                    user_id=session["user_id"] if session else None)
+                return self._json(HTTPStatus.ACCEPTED, {"ok": True})
+            if path == "/api/marketing/link":
+                token = self._token()
+                session = app.store.session(token)
+                if not session or not app.accounts.email_verified(session["user_id"], session["email"]):
+                    return self._json(HTTPStatus.UNAUTHORIZED, {"error": "Please sign in."})
+                if not hmac.compare_digest(self.headers.get("X-CSRF-Token", ""), csrf_for(token)):
+                    return self._json(HTTPStatus.FORBIDDEN, {"error": "Your session has expired. Reload and try again."})
+                body = self._body()
+                return self._json(HTTPStatus.OK, {"linked": app.marketing.link(session["user_id"], body.get("visit"))})
             if path == "/api/contact":
                 body = self._body()
                 email, message, source = validate_contact(body.get("email"), body.get("message"), body.get("source"))
@@ -199,6 +222,7 @@ class WebsiteHandler(BaseHTTPRequestHandler):
                     current_user_id=current["user_id"] if current else None)
                 token, user_id = app.store.sign_in_verified(proof["email"])
                 try:
+                    app.marketing.link(user_id, body.get("visit"))
                     note = app.accounts.mark_verified_email(user_id, proof["email"], channel="website",
                                                             expected_telegram_user_id=proof["telegram_user_id"])
                     if app.accounts.linked_account(user_id) != proof["telegram_user_id"]:
@@ -235,6 +259,7 @@ class WebsiteHandler(BaseHTTPRequestHandler):
                 proof = app.otp.verify(body.get("challenge"), body.get("code"), purpose="website")
                 token, user_id = app.store.sign_in_verified(proof["email_key"], proof["display_name"] or "")
                 try:
+                    app.marketing.link(user_id, body.get("visit"))
                     note = app.accounts.mark_verified_email(user_id, proof["email_key"], channel="website")
                 except ValueError:
                     app.store.logout(token)

@@ -24,9 +24,11 @@ from dotenv import load_dotenv
 from car_finder.accounts import Accounts
 from car_finder.app_logging import LEVELS, LogStore, configure_logging, error_details
 from car_finder.analytics import Analytics
-from car_finder.config import AgentModels, Settings
+from car_finder.config import AgentModels, Settings, website_public_origin
 from car_finder.database import Database
 from car_finder.management import Management
+from car_finder.marketing import Marketing
+from car_finder.marketing_exports import configuration_status
 from car_finder.model_settings import AgentModelStore
 from car_finder.plans import PLANS
 from car_finder.telegram import TelegramClient, TelegramError
@@ -50,7 +52,8 @@ def send_telegram(token: str, chat_id: int, text: str) -> None:
 class AdminApplication:
     def __init__(self, database: Database, username: str, password: str, telegram_token: str = "",
                  *, timezone_name: str = "Africa/Lagos", secure_cookie: bool = False, sender=send_telegram,
-                 payment_ngn_bank: str = "", payment_usd_bank: str = "", agent_models: AgentModels | None = None):
+                 payment_ngn_bank: str = "", payment_usd_bank: str = "", agent_models: AgentModels | None = None,
+                 website_public_url: str = "https://nextline.chat"):
         if not username or len(username) > 64 or len(password) < 12:
             raise ValueError("Set ADMIN_USERNAME and an ADMIN_PASSWORD of at least 12 characters")
         self.username = username
@@ -59,9 +62,11 @@ class AdminApplication:
         self.token = telegram_token
         self.secure_cookie = secure_cookie
         self.sender = sender
+        self.website_public_url = website_public_origin(website_public_url)
         self.accounts = Accounts(database, timezone_name)
         self.website_store = WebsiteStore(database)
         self.analytics = Analytics(database)
+        self.marketing = Marketing(database, timezone_name)
         self.model_store = AgentModelStore(database)
         self.agent_models = agent_models or AgentModels()
         self.management = Management(database)
@@ -284,6 +289,18 @@ class AdminHandler(BaseHTTPRequestHandler):
             app = self.server.application
             self._json(HTTPStatus.OK, app.model_store.describe(app.agent_models))
             return
+        if path == "/api/marketing/report":
+            try:
+                values = parse_qs(parsed_url.query, keep_blank_values=True)
+                if any(key not in {"start", "end"} or len(value) != 1 for key, value in values.items()):
+                    raise ValueError("Invalid report filters")
+                result = self.server.application.marketing.report(values.get("start", [""])[0], values.get("end", [""])[0])
+                result["website_public_url"] = self.server.application.website_public_url
+                result["platform_connections"] = configuration_status()
+                self._json(HTTPStatus.OK, result)
+            except ValueError as exc:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
         if path == "/api/log-settings":
             self._json(HTTPStatus.OK, {"level": self.server.application.logs.level(), "levels": list(LEVELS)})
             return
@@ -347,6 +364,10 @@ class AdminHandler(BaseHTTPRequestHandler):
                 logging.getLogger(__name__).info("Agent model settings changed", extra={"details": {
                     "actor": app.username, "models": body["models"]}})
                 self._json(HTTPStatus.OK, {"ok": True, **app.model_store.describe(app.agent_models)})
+                return
+            if path == "/api/marketing/spend":
+                app.marketing.save_spend(body)
+                self._json(HTTPStatus.OK, {"ok": True})
                 return
             if path == "/api/payment-settings":
                 app.management.save_payment_configuration(body)
@@ -413,7 +434,7 @@ def main() -> int:
                                os.environ.get("TELEGRAM_BOT_TOKEN", ""), timezone_name=settings.timezone,
                                secure_cookie=env.get("ADMIN_COOKIE_SECURE", "").lower() in {"1", "true", "yes"},
                                payment_ngn_bank=settings.payment_ngn_bank, payment_usd_bank=settings.payment_usd_bank,
-                               agent_models=settings.agent_models)
+                               agent_models=settings.agent_models, website_public_url=settings.website_public_url)
         server = AdminServer((env.get("ADMIN_HOST", "127.0.0.1"), int(env.get("ADMIN_PORT", "8080"))), app)
     except (ValueError, OSError) as exc:
         logging.getLogger(__name__).error("Admin configuration failed (%s)", type(exc).__name__, extra={"details": error_details(exc)})

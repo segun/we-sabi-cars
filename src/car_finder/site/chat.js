@@ -6,6 +6,21 @@ const form = $("#message-form"), sendButton = form.querySelector("button"), regi
 let csrf = "", loading = false, pending = false, sending = false, retryMessage = null;
 let lastSignature = "", authChallenge = "";
 
+async function campaignVisit() {
+  try {
+    if (typeof window === "undefined" || !window.WeSabiMarketing) return null;
+    await Promise.race([window.WeSabiMarketing.ready, new Promise(resolve => setTimeout(resolve, 1500))]);
+    return window.WeSabiMarketing.token();
+  } catch (_) { return null; }
+}
+
+async function linkCampaignVisit() {
+  const visit = await campaignVisit();
+  if (visit && csrf) {
+    try { await api("/api/marketing/link", {visit}); } catch (_) {}
+  }
+}
+
 async function api(path, body) {
   const options = {credentials:"same-origin", headers:{}};
   if (body !== undefined) {
@@ -84,6 +99,10 @@ function render(items, busy) {
         const image = document.createElement("img"); image.className = "message-photo"; image.src = url.href;
         image.alt = photo.caption || "Car listing photo"; image.loading = "lazy"; image.referrerPolicy = "no-referrer";
         bubble.append(image);
+        if (typeof photo.caption === "string" && photo.caption) {
+          const caption = document.createElement("div"); caption.className = "message-photo-caption";
+          addLinks(caption, photo.caption); bubble.append(caption);
+        }
       } catch (_) {}
     }
     const label = document.createElement("div"); label.className = "message-role";
@@ -117,7 +136,7 @@ $("#registration-form").addEventListener("submit", async event => {
       const result = await api("/api/auth/start", {name:$("#name").value, email:$("#email").value});
       authChallenge = result.challenge; setCodeStage(true);
     } else {
-      const result = await api("/api/auth/verify", {challenge:authChallenge, code:$("#email-code").value});
+      const result = await api("/api/auth/verify", {challenge:authChallenge, code:$("#email-code").value, visit:await campaignVisit()});
       $("#email-code").value = ""; authChallenge = ""; setCodeStage(false); csrf = result.csrf;
       registration.hidden = true; setEnabled(true); await refresh();
       if (result.notice) chatError(result.notice);
@@ -190,7 +209,7 @@ document.querySelectorAll(".suggestions [data-prompt]").forEach(button => button
       window.history.replaceState(null, "", window.location.pathname + window.location.search);
     }
     if (handoff) {
-      const result = await api("/api/auth/handoff", {token:handoff});
+      const result = await api("/api/auth/handoff", {token:handoff, visit:await campaignVisit()});
       csrf = result.csrf; registration.hidden = true; setEnabled(true); await refresh();
       if (result.notice) chatError(result.notice); else showLinkedStatus(result);
       input.focus(); return;
@@ -198,6 +217,7 @@ document.querySelectorAll(".suggestions [data-prompt]").forEach(button => button
     const session = await api("/api/session");
     if (!session.authenticated) { registration.hidden = false; $("#email").focus(); return; }
     csrf = session.csrf; setEnabled(true); await refresh(); showLinkedStatus(session);
+    await linkCampaignVisit();
   } catch (error) {
     if (handoff) {
       if (error.status === 400 || error.status === 409) {

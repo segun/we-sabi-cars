@@ -13,6 +13,7 @@ const displayName = (user) => user.full_name || channelName(user) + " user " + u
 let csrf = "", data = null, currentUser = null, customerUsage = null, activeView = "overview", toastTimer, settingsLoadId = 0;
 let logLoadId = 0, logCursors = [], logNext = null;
 let modelSettingsLoadId = 0, modelSettings = null;
+let marketingLoadId = 0, marketingWebsite = "";
 
 async function api(path, body) {
   const options = {credentials:"same-origin", headers:{}};
@@ -47,7 +48,7 @@ function toast(message, error = false) {
 }
 
 function showLogin() {
-  csrf = ""; data = null; currentUser = null; customerUsage = null; settingsLoadId++; logLoadId++; modelSettingsLoadId++; modelSettings = null;
+  csrf = ""; data = null; currentUser = null; customerUsage = null; settingsLoadId++; logLoadId++; modelSettingsLoadId++; marketingLoadId++; modelSettings = null;
   $("#app-view").hidden = true;
   $("#login-view").hidden = false;
   $("#settings-form").hidden = true;
@@ -65,10 +66,49 @@ function view(name) {
   activeView = name;
   $$(".view").forEach(el => el.hidden = el.id !== "view-" + name);
   $$(".nav-item").forEach(el => el.classList.toggle("active", el.dataset.view === name));
-  $("#breadcrumb").textContent = ({overview:"OVERVIEW", users:"CUSTOMERS", usage:"SEARCH USAGE", payments:"PAYMENTS", inbox:"INBOX", settings:"PAYMENT SETTINGS", logs:"APPLICATION LOGS", models:"AGENT MODELS"})[name];
+  $("#breadcrumb").textContent = ({overview:"OVERVIEW", users:"CUSTOMERS", usage:"SEARCH USAGE", marketing:"AD TRACKING", payments:"PAYMENTS", inbox:"INBOX", settings:"PAYMENT SETTINGS", logs:"APPLICATION LOGS", models:"AGENT MODELS"})[name];
   if (name === "settings") loadPaymentSettings().catch(() => {});
   if (name === "models") loadAgentModels().catch(() => {});
   if (name === "logs") { logCursors = []; loadLogs(true).catch(() => {}); }
+  if (name === "marketing") loadMarketing().catch(() => {});
+}
+
+const campaignLabel = value => String(value || "").trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 100);
+const currencyTotals = totals => Object.entries(totals || {}).map(([currency, value]) => `${currency} ${Number(value).toLocaleString("en-NG", {maximumFractionDigits:2})}`).join(" · ") || "—";
+function costPer(row, count) {
+  const entries = Object.entries(row.spend || {});
+  return entries.length === 1 && count ? `${entries[0][0]} ${(Number(entries[0][1]) / count).toLocaleString("en-NG", {maximumFractionDigits:2})}` : "—";
+}
+function campaignRoas(row) {
+  const entries = Object.entries(row.spend || {});
+  if (entries.length !== 1 || !Number(entries[0][1])) return "—";
+  const [currency, spend] = entries[0], revenue = row.revenue || {};
+  if (Object.keys(revenue).some(key => key !== currency)) return "—";
+  return (Number(revenue[currency] || 0) / Number(spend)).toFixed(2) + "x";
+}
+function campaignCtr(row) {
+  return row.impressions ? (100 * Number(row.clicks || 0) / Number(row.impressions)).toFixed(2) + "%" : "—";
+}
+async function loadMarketing() {
+  const loadId = ++marketingLoadId;
+  $("#marketing-status").textContent = "Loading campaign results…";
+  try {
+    const params = new URLSearchParams();
+    if ($("#marketing-start").value) params.set("start", $("#marketing-start").value);
+    if ($("#marketing-end").value) params.set("end", $("#marketing-end").value);
+    const report = await api("/api/marketing/report?" + params);
+    if (loadId !== marketingLoadId || !csrf) return;
+    marketingWebsite = report.website_public_url;
+    $("#marketing-start").value = report.start; $("#marketing-end").value = report.end;
+    $("#marketing-table").innerHTML = report.rows.length ? report.rows.map(row => `<tr><td><strong>${esc(row.source)}</strong><small>${esc(row.campaign || "—")}</small></td><td>${esc(row.content || "—")}</td><td>${Object.keys(row.spend || {}).length ? number(row.impressions) : "—"}</td><td>${Object.keys(row.spend || {}).length ? number(row.clicks) : "—"}</td><td>${esc(campaignCtr(row))}</td><td>${number(row.visits)}</td><td>${number(row.registrations)}</td><td>${number(row.first_searches)}</td><td>${number(row.paying_customers)}</td><td>${esc(currencyTotals(row.revenue))}</td><td>${esc(currencyTotals(row.spend))}</td><td>${esc(costPer(row,row.visits))}</td><td>${esc(costPer(row,row.registrations))}</td><td>${esc(costPer(row,row.first_searches))}</td><td>${esc(costPer(row,row.paying_customers))}</td><td>${esc(campaignRoas(row))}</td></tr>`).join("") : '<tr><td colspan="16"><p class="empty">No campaign activity for these dates.</p></td></tr>';
+    $("#marketing-status").textContent = `Reporting in ${report.timezone}. Clicks and impressions are manually entered; visits and conversions are recorded by WeSabiCars.`;
+    const connections = Object.entries(report.platform_connections || {}).map(([name, enabled]) => `${name}: ${enabled ? "configured" : "not configured"}`).join(" · ");
+    const exports = (report.exports || []).map(item => `${item.platform} ${item.status}: ${item.total}`).join(" · ");
+    $("#marketing-connections").textContent = `Conversion APIs — ${connections}. ${exports ? "Events: " + exports + ". " : ""}Telegram conversions are included in this dashboard; platform APIs receive website conversions.`;
+  } catch (error) {
+    if (loadId === marketingLoadId) $("#marketing-status").textContent = error.message;
+    throw error;
+  }
 }
 
 async function loadLogs(includeSettings = false) {
@@ -426,6 +466,30 @@ $("#log-level-form").addEventListener("submit", (event) => {
     toast(`System log level set to ${result.level}.`);
   });
 });
+$("#marketing-filter").addEventListener("submit", event => {
+  event.preventDefault(); loadMarketing().catch(() => {});
+});
+$("#marketing-link-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const source = campaignLabel($("#marketing-link-source").value);
+  const campaign = campaignLabel($("#marketing-link-campaign").value);
+  const content = campaignLabel($("#marketing-link-content").value);
+  if (!marketingWebsite || !source || !campaign || !content) { toast("Enter a source, campaign and version.", true); return; }
+  const destination = $("#marketing-link-destination").value === "/" ? "/" : "/chat";
+  const url = new URL(destination, marketingWebsite);
+  url.search = new URLSearchParams({utm_source:source, utm_medium:"paid_social", utm_campaign:campaign, utm_content:content});
+  $("#marketing-link-output").value = url.toString();
+});
+$("#marketing-spend-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const form = event.currentTarget, button = form.querySelector("button[type=submit]"), fields = new FormData(form);
+  perform(button, async () => {
+    const payload = Object.fromEntries(fields);
+    payload.medium = "paid_social";
+    payload.impressions = Number(payload.impressions); payload.clicks = Number(payload.clicks);
+    await api("/api/marketing/spend", payload); await loadMarketing(); toast("Daily ad spend saved.");
+  });
+});
 $("#log-filter-form").addEventListener("submit", (event) => {
   event.preventDefault();
   logCursors = [];
@@ -455,6 +519,7 @@ $("#refresh").addEventListener("click", (event) => perform(event.currentTarget, 
   if (activeView === "settings") { await loadPaymentSettings(); toast("Payment settings refreshed."); }
   else if (activeView === "models") { await loadAgentModels(); toast("Model settings refreshed."); }
   else if (activeView === "logs") { logCursors = []; await loadLogs(true); toast("Logs refreshed."); }
+  else if (activeView === "marketing") { await loadMarketing(); toast("Campaign results refreshed."); }
   else { await refresh(); toast("Dashboard refreshed."); }
 }));
 async function logout(event) { await perform(event.currentTarget, async () => { await api("/api/logout", {}); showLogin(); }); }

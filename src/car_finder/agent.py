@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-import ipaddress
 import json
 import logging
 import re
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 from agents import Agent, ModelSettings, RunConfig, RunHooks, Runner, WebSearchTool
 from pydantic import BaseModel, field_validator
@@ -18,6 +16,7 @@ from car_finder.app_logging import TRACE, error_details
 from car_finder.config import AgentModels
 from car_finder.database import Database
 from car_finder.listing_history import ListingHistory, clean_listing_url, listing_fingerprints, listing_url_key as _key
+from car_finder.listing_photos import ListingPhotoExtractor
 from car_finder.markets import SOURCE_HINTS, SearchMarket, listing_matches_market, location_countries, marketplace
 from car_finder.model_settings import AgentModelStore
 from car_finder.plans import LISTINGS_PER_RESULT
@@ -248,45 +247,6 @@ def _valid_listings(answer: SearchAnswer, responses: list[object],
             if len(valid) == limit:
                 break
     return valid
-
-
-def _safe_photo_url(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    try:
-        parts = urlsplit(value)
-        host = (parts.hostname or "").lower()
-        if parts.scheme != "https" or not host or parts.username or parts.password or parts.port not in (None, 443):
-            return False
-        if host == "localhost" or host.endswith((".localhost", ".local")):
-            return False
-        try:
-            return ipaddress.ip_address(host).is_global
-        except ValueError:
-            return "." in host
-    except ValueError:
-        return False
-
-
-def listing_photos(answer: SearchAnswer, responses: list[object],
-                   market: SearchMarket | None = None) -> list[dict[str, str]]:
-    """Use only image results whose source page is the actual listing."""
-    images: dict[tuple[str, str, str], str] = {}
-    for response in responses:
-        for item in _get(response, "output", []) or []:
-            if _get(item, "type") != "web_search_call":
-                continue
-            for result in _get(item, "results", []) or []:
-                if _get(result, "type") != "image_result":
-                    continue
-                key, url = _key(_get(result, "source_website_url")), _get(result, "image_url")
-                if key and _safe_photo_url(url):
-                    images.setdefault(key, url)
-    return [
-        {"url": images[key], "caption": listing.title + "\n" + listing.url}
-        for listing, _ in _valid_listings(answer, responses, market)
-        if (key := _key(listing.url)) in images
-    ]
 
 
 def render_answer(answer: SearchAnswer, responses: list[object],
@@ -530,11 +490,10 @@ class CarFinderAgent:
         )
         self.photo_agent = Agent(
             name="Car Finder with listing photos",
-            instructions=INSTRUCTIONS + "\nFor each sourced listing, search for photos from that exact listing page. "
-                         "Do not substitute a photo of a different vehicle.",
+            instructions=INSTRUCTIONS,
             model=self.models.photo_search,
-            tools=[WebSearchTool(search_content_types=["text", "image"], image_settings={"max_results": 10})],
-            model_settings=ModelSettings(response_include=["web_search_call.action.sources", "web_search_call.results"]),
+            tools=[WebSearchTool()],
+            model_settings=ModelSettings(response_include=["web_search_call.action.sources"]),
             output_type=SearchAnswer,
         )
         self.location_agent = Agent(
@@ -836,7 +795,8 @@ class CarFinderAgent:
                 await verify_new_candidates()
 
             answer = SearchAnswer(kind="results", message="", listings=list(verified.values()))
-            count = len(_valid_listings(answer, responses, market))
+            final_listings = _valid_listings(answer, responses, market)
+            count = len(final_listings)
             log.info("Search verification completed", extra={"details": {"passes": search_passes,
                 "verified_count": count, "maximum_count": LISTINGS_PER_RESULT}})
             if not count:
@@ -849,12 +809,15 @@ class CarFinderAgent:
             if not scheduled:
                 self.preferences.save_context(user_id, context)
             await session.add_items([{"role": "assistant", "content": rendered}])
+            photo_links = await ListingPhotoExtractor().extract(
+                [(listing.title, listing.url) for listing, _ in final_listings]
+            ) if photos else []
             return AgentReply(
                 text=rendered, outcome="results", result_count=count,
-                photos=listing_photos(answer, responses, market) if photos and count else [],
+                photos=photo_links,
                 usage=capture.usage(all_responses),
                 listings=[{"url": listing.url, "vin": listing.vin or ""}
-                          for listing, _ in _valid_listings(answer, responses, market)],
+                          for listing, _ in final_listings],
             )
         except Exception as exc:
             log.error("Search execution failed (%s)", type(exc).__name__, extra={"details": error_details(exc)})

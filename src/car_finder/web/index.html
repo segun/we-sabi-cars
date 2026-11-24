@@ -30,6 +30,7 @@
       <button class="nav-item active" data-view="overview"><span class="nav-icon">◫</span> Overview</button>
       <button class="nav-item" data-view="users"><span class="nav-icon">◉</span> Customers <span id="nav-users" class="nav-count"></span></button>
       <button class="nav-item" data-view="usage"><span class="nav-icon">◷</span> Search usage</button>
+      <button class="nav-item" data-view="marketing"><span class="nav-icon">↗</span> Ad tracking</button>
       <button class="nav-item" data-view="payments"><span class="nav-icon">↗</span> Payments <span id="nav-payments" class="nav-count alert-count"></span></button>
       <button class="nav-item" data-view="inbox"><span class="nav-icon">▤</span> Inbox <span id="nav-inbox" class="nav-count alert-count"></span></button>
       <button class="nav-item" data-view="logs"><span class="nav-icon">≡</span> Application logs</button>
@@ -61,6 +62,24 @@
         <div class="page-heading"><div><p class="eyebrow">TOKENS &amp; COST</p><h1>Search usage<span class="accent">.</span></h1><p>See each customer's manual searches, scheduled runs and schedule setup separately.</p></div></div>
         <div class="panel"><div class="table-toolbar"><div><h2>Usage by agent and model</h2><p class="muted">Lifetime usage recorded since agent-level tracking was introduced. Earlier usage remains in the search totals below.</p></div></div><div class="table-wrap"><table><thead><tr><th>Agent</th><th>Model</th><th>Responses</th><th>Tokens</th><th>Web searches</th><th>Est. cost</th></tr></thead><tbody id="agent-usage-table"></tbody></table></div></div>
         <div class="panel"><div class="table-toolbar"><div><h2>Usage by search</h2><p class="muted">Showing the latest 500 groups. Older records without search details are marked as earlier usage.</p></div><label class="sr-only" for="usage-filter">Filter search usage</label><select id="usage-filter" class="search"><option value="all">All usage</option><option value="manual">Manual searches</option><option value="scheduled">Scheduled runs</option><option value="setup">Schedule setup</option><option value="earlier">Earlier ungrouped usage</option></select></div><div class="table-wrap"><table><thead><tr><th>Customer</th><th>Search</th><th>Type</th><th>Tokens</th><th>Est. cost</th><th>Last activity</th></tr></thead><tbody id="usage-table"></tbody></table></div></div>
+      </section>
+
+      <section id="view-marketing" class="view" hidden>
+        <div class="page-heading"><div><p class="eyebrow">CAMPAIGNS &amp; CONVERSIONS</p><h1>Ad tracking<span class="accent">.</span></h1><p>Compare campaigns and creative versions by visits, first searches and confirmed payments.</p></div></div>
+        <section class="panel"><div class="table-toolbar"><div><h2>Campaign results</h2><p class="muted">Last tagged visit within seven days. The date range selects ad visits; later conversions from those visits are included.</p></div></div>
+          <form id="marketing-filter" class="log-filters"><label>From<input id="marketing-start" type="date"></label><label>To<input id="marketing-end" type="date"></label><div class="log-filter-actions"><button class="button primary" type="submit">Apply dates</button></div></form>
+          <p id="marketing-status" class="muted" role="status"></p>
+          <p id="marketing-connections" class="footnote"></p>
+          <div class="table-wrap"><table><thead><tr><th>Source / campaign</th><th>Version</th><th>Impressions</th><th>Clicks</th><th>CTR</th><th>Visits</th><th>Verified</th><th>First searches</th><th>New payers</th><th>Revenue</th><th>Ad spend</th><th>Cost / visit</th><th>Cost / signup</th><th>Cost / search</th><th>Cost / payer</th><th>ROAS</th></tr></thead><tbody id="marketing-table"></tbody></table></div>
+          <p class="footnote">Revenue and spend stay in their original currencies. Cost and ROAS are shown only when spend is in one currency; they are not profit. Enter ad-platform spend below.</p>
+        </section>
+        <section class="panel"><h2>Create an ad link</h2><p class="muted">Use the same campaign and version in your spend entry.</p>
+          <form id="marketing-link-form" class="log-filters"><label>Source<select id="marketing-link-source"><option value="meta">Meta</option><option value="facebook">Facebook</option><option value="instagram">Instagram</option><option value="tiktok">TikTok</option><option value="snapchat">Snapchat</option></select></label><label>Campaign<input id="marketing-link-campaign" value="ng_launch" maxlength="100" required></label><label>Version<input id="marketing-link-content" value="a" maxlength="100" required></label><label>Destination<select id="marketing-link-destination"><option value="/chat">Website chat</option><option value="/">Home page</option></select></label><div class="log-filter-actions"><button class="button primary" type="submit">Create link</button></div></form>
+          <label>Ad URL<input id="marketing-link-output" type="text" readonly aria-label="Generated ad URL"></label>
+        </section>
+        <section class="panel"><h2>Record ad spend</h2><p class="muted">Enter a daily total from the ad platform. Saving the same date, source, campaign, version and currency replaces that entry.</p>
+          <form id="marketing-spend-form" class="log-filters"><label>Date<input name="date" type="date" required></label><label>Source<select name="source"><option value="meta">Meta</option><option value="facebook">Facebook</option><option value="instagram">Instagram</option><option value="tiktok">TikTok</option><option value="snapchat">Snapchat</option></select></label><label>Campaign<input name="campaign" maxlength="100" required placeholder="ng_launch"></label><label>Version<input name="content" maxlength="100" required placeholder="a"></label><label>Currency<select name="currency"><option>NGN</option><option>USD</option><option>GBP</option><option>EUR</option></select></label><label>Spend<input name="amount" type="number" min="0" step="0.01" required></label><label>Impressions<input name="impressions" type="number" min="0" step="1" value="0" required></label><label>Link clicks<input name="clicks" type="number" min="0" step="1" value="0" required></label><div class="log-filter-actions"><button class="button primary" type="submit">Save daily spend</button></div></form>
+        </section>
       </section>
 
       <section id="view-payments" class="view" hidden>

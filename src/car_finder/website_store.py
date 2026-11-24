@@ -15,6 +15,7 @@ from car_finder.account_links import linked_counterpart, subscription_owner
 from car_finder.database import Database
 from car_finder.delivery import Delivery
 from car_finder.listing_history import ListingHistory
+from car_finder.marketing import Marketing
 
 
 def now() -> str:
@@ -55,6 +56,7 @@ class WebsiteStore:
     def __init__(self, database: Database):
         self.db = database
         self.listing_history = ListingHistory(database)
+        self.marketing = Marketing(database)
         with database.transaction(write=True) as q:
             sequence = "BIGINT PRIMARY KEY AUTO_INCREMENT" if database.mysql else "INTEGER PRIMARY KEY AUTOINCREMENT"
             q.execute(f"CREATE TABLE IF NOT EXISTS website_sequence (id {sequence})")
@@ -121,6 +123,7 @@ class WebsiteStore:
             q.execute("INSERT INTO customers(user_id, chat_id, full_name, email, registration_state, created_at) "
                       "VALUES (?, ?, ?, ?, 'complete', ?)",
                       (user_id, user_id, name or None, email, current.isoformat()))
+            self.marketing.candidate(q, user_id)
             q.execute("INSERT INTO customer_channels(user_id, channel) VALUES (?, 'website')", (user_id,))
             q.execute("INSERT INTO website_accounts(email_key, user_id, password_hash) VALUES (?, ?, ?)",
                       (email.casefold(), user_id, hashed_password))
@@ -144,6 +147,7 @@ class WebsiteStore:
                 q.execute("INSERT INTO customers(user_id,chat_id,full_name,email,registration_state,created_at) "
                           "VALUES (?, ?, ?, ?, 'complete', ?)",
                           (user_id, user_id, name or None, email, current.isoformat()))
+                self.marketing.candidate(q, user_id)
                 q.execute("INSERT INTO customer_channels(user_id,channel) VALUES (?, 'website')", (user_id,))
                 q.execute("INSERT INTO website_accounts(email_key,user_id,password_hash) VALUES (?, ?, 'otp-only')",
                           (email.casefold(), user_id))
@@ -290,6 +294,11 @@ class WebsiteStore:
                       "VALUES (?, ?, 'assistant', ?, ?)",
                       (f"reply:{update_id}", user_id, delivery.serialize(), now()))
             self.listing_history.record(user_id, delivery.listings, query=q)
+            if delivery.reservation_id and delivery.listings:
+                reservation = q.execute("SELECT status FROM result_reservations WHERE request_id=? AND user_id=?" + self.db.for_update,
+                                        (delivery.reservation_id, owner)).fetchone()
+                if reservation and reservation["status"] == "reserved":
+                    self.marketing.delivered(q, user_id, delivery.reservation_id, "website")
             for table, reservation in (("result_reservations", delivery.reservation_id),
                                        ("vin_reservations", delivery.vin_reservation_id)):
                 if reservation:

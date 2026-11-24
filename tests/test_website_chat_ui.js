@@ -5,7 +5,9 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 class Element {
-  constructor() {
+  constructor(tagName = "") {
+    this.tagName = tagName;
+    this.children = [];
     this.hidden = false;
     this.disabled = false;
     this.value = "";
@@ -18,8 +20,8 @@ class Element {
   }
   addEventListener(type, handler) { this.handlers[type] = handler; }
   querySelector() { return sendButton; }
-  replaceChildren() {}
-  append() {}
+  replaceChildren(...children) { this.children = children; }
+  append(...children) { this.children.push(...children); }
   focus() {}
   showModal() { this.open = true; }
   close() { this.open = false; }
@@ -44,7 +46,7 @@ const document = {
   hidden: false,
   querySelector: element,
   querySelectorAll: selector => selector === "[data-command]" ? commands : [],
-  createElement: () => new Element(),
+  createElement: tagName => new Element(tagName),
   createTextNode: text => ({textContent: text}),
   addEventListener() {},
 };
@@ -62,7 +64,7 @@ async function fetch(url, options) {
   }
   throw new Error("Unexpected request: " + url);
 }
-const context = {document, fetch, crypto: {randomUUID: () => `uuid-${++nextUuid}`},
+const context = {document, fetch, URL, crypto: {randomUUID: () => `uuid-${++nextUuid}`},
   sessionStorage: {getItem: () => null, removeItem() {}}, setInterval() {}};
 vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../src/car_finder/site/chat.js"), "utf8"), context);
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -92,5 +94,16 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(messageAttempts[0].message_id, messageAttempts[1].message_id,
     "a retry after a lost response must not queue a second search");
   assert.equal(input.value, "");
+  const listingUrl = "https://example.com/car/123";
+  context.render([{role:"assistant", text:"Found a listing", photos:[{
+    url:"https://cdn.example/car.jpg", caption:`Toyota Prius\n${listingUrl}`,
+  }]}], false);
+  const find = (node, predicate) => predicate(node) ? node : (node.children || []).map(child => find(child, predicate)).find(Boolean);
+  const message = element("#messages");
+  const photo = find(message, node => node.className === "message-photo");
+  const caption = find(message, node => node.className === "message-photo-caption");
+  assert.equal(photo.src, "https://cdn.example/car.jpg");
+  assert.ok(find(caption, node => node.tagName === "a" && node.href === listingUrl),
+    "each photo should identify and link to its listing");
   console.log("Website chat UI checks passed.");
 })().catch(error => { console.error(error); process.exitCode = 1; });

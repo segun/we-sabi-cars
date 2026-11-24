@@ -7,6 +7,7 @@ import secrets
 import uuid
 
 from car_finder.database import Database
+from car_finder.marketing import Marketing
 from car_finder.payment_options import selected_payment_method
 from car_finder.plans import PLANS, plan_expiry
 
@@ -29,6 +30,7 @@ PURCHASE_TERMS = (
 class StarsPayments:
     def __init__(self, database: Database):
         self.db = database
+        self.marketing = Marketing(database)
         with self.db.transaction(write=True) as q:
             q.execute("""CREATE TABLE IF NOT EXISTS payment_settings (
                 setting_key VARCHAR(80) PRIMARY KEY, setting_value TEXT NOT NULL
@@ -193,6 +195,8 @@ class StarsPayments:
             q.execute("""INSERT INTO star_payments(charge_id, invoice_payload, user_id, plan_code, currency, stars,
                         status, issue, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                       (charge, payload, user_id, plan_code, currency, stars, status, issue, expiry, now.isoformat()))
+            if status == "paid":
+                self.marketing.purchase(q, user_id, "stars:" + charge, channel="telegram", currency="XTR", amount=str(stars))
             return {"charge_id": charge, "user_id": user_id, "plan_code": plan_code,
                     "status": status, "issue": issue, "expires_at": expiry,
                     "starts_at": start.isoformat() if start else None, "created_at": now.isoformat()}
@@ -209,6 +213,7 @@ class StarsPayments:
             if row["status"] not in {"refunded", "refund_reviewed"}:
                 q.execute("UPDATE star_payments SET status='refunded', issue=?, refunded_at=? WHERE charge_id=?",
                           ("Refunded; review plan access", datetime.now(timezone.utc).isoformat(), charge))
+                self.marketing.reverse_purchase(q, "stars:" + charge)
             return True
 
     def payments(self) -> list[dict]:

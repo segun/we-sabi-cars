@@ -47,7 +47,8 @@ def main() -> int:
                           "email_otp_challenges", "email_otp_guard",
                           "customer_search_locations", "customer_search_sites", "customer_search_settings", "customer_search_default_sites", "customer_search_guard", "customer_search_shared", "customer_search_context",
                           "payment_settings", "payment_requests", "star_invoices", "star_payments", "star_purchase_terms", "support_messages", "usage_searches",
-                          "usage_active_searches", "usage_attributions", "usage_agent_components", "agent_model_settings", "vin_report_ids", "goodcar_vin_requests"):
+                          "usage_active_searches", "usage_attributions", "usage_agent_components", "agent_model_settings", "vin_report_ids", "goodcar_vin_requests",
+                          "marketing_visits", "marketing_registration_candidates", "marketing_events", "marketing_spend", "marketing_exports"):
                 count = q.execute(f"SELECT COUNT(*) AS total FROM {table}").fetchone()["total"]
                 if count:
                     raise ValueError(f"Target {table} is not empty; migration stopped without copying")
@@ -112,6 +113,11 @@ def main() -> int:
                 ("agent_model_settings", ("role", "model", "updated_at")),
                 ("vin_report_ids", ("vin", "mode", "report_id", "created_at", "completed")),
                 ("goodcar_vin_requests", ("request_id", "vin", "status", "response", "created_at")),
+                ("marketing_visits", ("visit_hash", "user_id", "source", "medium", "campaign", "content", "landed_at", "landing_path", "fbclid", "ttclid", "sccid", "client_ip", "user_agent")),
+                ("marketing_registration_candidates", ("user_id",)),
+                ("marketing_events", ("event_id", "user_id", "kind", "channel", "occurred_at", "visit_hash", "currency", "amount", "reversed")),
+                ("marketing_spend", ("spend_id", "spend_date", "source", "medium", "campaign", "content", "currency", "amount", "impressions", "clicks", "updated_at")),
+                ("marketing_exports", ("event_id", "platform", "status", "attempts", "next_attempt_at", "lease_until", "last_error", "updated_at")),
             )
             for table, columns in specifications:
                 if table not in tables:

@@ -101,19 +101,62 @@ The worker chooses a model independently for each role. With no model settings p
 | Criteria interpreter | `OPENAI_CRITERIA_MODEL` | `gpt-6-luna` |
 | Conversation | `OPENAI_CONVERSATION_MODEL` | `gpt-6-luna` |
 | Search | `OPENAI_SEARCH_MODEL` | `gpt-6.1-terra` |
-| Photo search | `OPENAI_PHOTO_SEARCH_MODEL` | `gpt-6.1-terra` |
+| Search for plans with photos | `OPENAI_PHOTO_SEARCH_MODEL` | `gpt-6.1-terra` |
 | Listing location verification | `OPENAI_LOCATION_MODEL` | `gpt-6.1-terra` |
 | Schedule interpretation | `OPENAI_SCHEDULE_MODEL` | `gpt-6-luna` |
 
 In the admin website, open **Agent models** and choose a model for each role. Saving applies the changes to new Telegram, website and scheduled requests without a restart; a request already in progress keeps its original choices. The choices are stored in the shared database and take precedence over environment settings. The dropdown includes Luna, Terra, Sol and Astra with their standard input/output prices. The API key must have access to the selected models.
 
-Alternatively, set any role's environment value as an initial default and restart the bot and admin to apply it where no administrator choice has been saved. Models must support structured outputs; search and location models must support the Responses API web search tool, and the photo model must also support image search.
+Alternatively, set any role's environment value as an initial default and restart the bot and admin to apply it where no administrator choice has been saved. Models must support structured outputs; search and location models must support the Responses API web search tool. For plans with photos, the application extracts image links from verified listing pages without sending images to the model. Some sites may block automated access or prevent image embedding.
 
 The old example configuration set `OPENAI_MODEL=gpt-6.2-astra` globally. On upgrade, that particular legacy value gives way to the lower-cost defaults above. To keep Astra for a role, select it in the admin page or set that role's environment variable explicitly. Other legacy `OPENAI_MODEL` values remain a fallback for roles without an environment override or saved admin choice. Copying the code does not update the protected server environment file. Review listing quality, location checks and scheduling accuracy after changing models.
 
 OpenAI can automatically cache eligible prompt prefixes; the app does not explicitly set a cache policy or guarantee cache hits. The dashboard reports cached input and cache-write tokens when the provider returns them. On GPT-6.2, the SDK currently sends the agent instructions in the top-level `instructions` field; OpenAI documents that these instructions are not an eligible reusable prefix there, so cache savings on those instructions should not be assumed. Search-content tokens and web-search tool calls are billed separately from model output.
 
 Start the website in another terminal with `uv run car-finder-website`. It uses the same database and the bot's durable worker to process browser messages, so keep both processes running. The website is at `http://127.0.0.1:8000`.
+
+### Advertising attribution
+
+The admin **Ad tracking** page creates tagged campaign links and reports tagged
+visits, verified new customers, customers receiving their first listing, new
+paying customers, and confirmed payment revenue. It breaks results down by
+source, campaign and creative version. Enter daily ad spend, impressions and
+clicks from each ad platform on that page; these figures are not imported
+automatically. Spending and revenue stay in their original currencies and the
+displayed ROAS is gross revenue divided by ad spend, not profit. The selected
+date range selects the dates of the credited ad visits and includes subsequent
+conversions attributed to those visits. Unattributed outcomes use their event
+dates. Recent cohorts may still be collecting conversions.
+
+Campaign tags use `utm_source`, `utm_medium`, `utm_campaign` and `utm_content`.
+The website retains an opaque visit token for seven days and passes it to the
+Telegram bot when a visitor chooses the Telegram link. Verified linked website
+and Telegram accounts share campaign attribution. Each conversion is credited
+to the most recent linked tagged visit in the preceding seven days. A first
+search is counted only after at least one listing is delivered; a bank payment
+counts only after administrator verification, and Telegram Stars count only
+after confirmation. Refunds are removed from first-party revenue. Users who
+block the tracking script, switch devices before linking accounts, or convert
+outside the attribution window may remain unattributed.
+
+Optional server-side ad conversion connections are configured with these pairs
+in the shared server environment: `META_PIXEL_ID` and
+`META_CONVERSIONS_ACCESS_TOKEN`, `TIKTOK_PIXEL_ID` and
+`TIKTOK_EVENTS_ACCESS_TOKEN`, and `SNAP_PIXEL_ID` and
+`SNAP_CONVERSIONS_ACCESS_TOKEN`. Keep the access tokens secret. Leave any pair
+empty to leave that connection disabled. The bot worker queues verified website
+registrations, first delivered searches and confirmed website payments for the
+matching platform, retries temporary failures with a stable event ID, and
+expires events after seven days. The admin page shows connection and queue
+status. Telegram conversions are included in first-party reporting but are not
+sent to the platforms as website events. This server-side connection does not
+install a browser pixel or import platform statistics. Matching uses the ad
+click ID when supplied, the visitor's IP address and browser user agent; it does
+not send email addresses, VINs or chat messages. The bot clears click IDs, IP
+addresses and user agents after 15 days while retaining campaign totals.
+Platform credentials and a
+live Events Manager test are still needed before claiming platform attribution
+is working.
 
 ### Website chat
 
