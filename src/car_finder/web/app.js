@@ -10,9 +10,10 @@ const date = (value) => value ? new Date(value).toLocaleString("en-NG", {dateSty
 const logDate = (value) => value ? new Date(value).toLocaleString("en-NG", {year:"numeric", month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", second:"2-digit", fractionalSecondDigits:3}) : "—";
 const channelName = (user) => user?.channel === "website" ? "Website" : "Telegram";
 const displayName = (user) => user.full_name || channelName(user) + " user " + user.user_id;
-let csrf = "", data = null, currentUser = null, customerUsage = null, activeView = "overview", toastTimer, settingsLoadId = 0;
+let csrf = "", data = null, currentUser = null, customerUsage = null, activeView = "overview", toastTimer;
 let logLoadId = 0, logCursors = [], logNext = null;
 let modelSettingsLoadId = 0, modelSettings = null;
+let searchSettingsLoadId = 0;
 let marketingLoadId = 0, marketingWebsite = "";
 
 async function api(path, body) {
@@ -30,7 +31,9 @@ async function api(path, body) {
   try { result = await response.json(); }
   catch (_) { throw new Error("The admin service returned an invalid response. Please retry."); }
   if (!response.ok) {
-    if (response.status === 401 && path !== "/api/login") showLogin();
+    if (response.status === 401 && path !== "/api/login") {
+      showLogin("Your admin session ended. Please sign in again.");
+    }
     const error = new Error(result.error || "The request failed.");
     error.status = response.status;
     throw error;
@@ -47,17 +50,29 @@ function toast(message, error = false) {
   toastTimer = setTimeout(() => el.hidden = true, 4500);
 }
 
-function showLogin() {
-  csrf = ""; data = null; currentUser = null; customerUsage = null; settingsLoadId++; logLoadId++; modelSettingsLoadId++; marketingLoadId++; modelSettings = null;
+function showLogin(message = "") {
+  csrf = ""; data = null; currentUser = null; customerUsage = null; logLoadId++; modelSettingsLoadId++; searchSettingsLoadId++; marketingLoadId++; modelSettings = null;
   $("#app-view").hidden = true;
   $("#login-view").hidden = false;
-  $("#settings-form").hidden = true;
-  $("#settings-form").reset();
+  $("#login-error").textContent = message;
   if ($("#user-dialog").open) $("#user-dialog").close();
   view("overview");
 }
 
-function showApp() {
+async function showApp(token, signingIn = false) {
+  csrf = token;
+  // The first dashboard request checks that the browser sent the session cookie.
+  try { await refresh(); }
+  catch (error) {
+    if (error.status === 401) {
+      if (signingIn) {
+        $("#login-error").textContent = "Your username and password were accepted, but the session didn't start. Allow cookies for this site and try again.";
+      }
+      return;
+    }
+    toast(error.message, true);
+  }
+  if (!csrf) return;
   $("#login-view").hidden = true;
   $("#app-view").hidden = false;
 }
@@ -66,9 +81,9 @@ function view(name) {
   activeView = name;
   $$(".view").forEach(el => el.hidden = el.id !== "view-" + name);
   $$(".nav-item").forEach(el => el.classList.toggle("active", el.dataset.view === name));
-  $("#breadcrumb").textContent = ({overview:"OVERVIEW", users:"CUSTOMERS", usage:"SEARCH USAGE", marketing:"AD TRACKING", payments:"PAYMENTS", inbox:"INBOX", settings:"PAYMENT SETTINGS", logs:"APPLICATION LOGS", models:"AGENT MODELS"})[name];
-  if (name === "settings") loadPaymentSettings().catch(() => {});
+  $("#breadcrumb").textContent = ({overview:"OVERVIEW", users:"CUSTOMERS", usage:"SEARCH USAGE", marketing:"AD TRACKING", payments:"PAYMENTS", inbox:"INBOX", logs:"APPLICATION LOGS", models:"AGENT MODELS", "search-settings":"BLOCKED SITES"})[name];
   if (name === "models") loadAgentModels().catch(() => {});
+  if (name === "search-settings") loadSearchSettings().catch(() => {});
   if (name === "logs") { logCursors = []; loadLogs(true).catch(() => {}); }
   if (name === "marketing") loadMarketing().catch(() => {});
 }
@@ -163,12 +178,6 @@ function userAvatar(user) {
   return esc(displayName(user).split(/\s+/).filter(Boolean).slice(0,2).map(part => part[0]).join("").toUpperCase());
 }
 
-function renderPaymentMethod(settings) {
-  const starsActive = settings?.payment_method === "stars";
-  $("#sidebar-payment-method").textContent = starsActive ? "Telegram Stars" : "Bank transfer";
-  $("#sidebar-payment-detail").textContent = starsActive ? "Plans activate after payment" : "Payments require verification";
-}
-
 function render() {
   if (!data) return;
   const t = data.totals, users = data.users;
@@ -178,7 +187,6 @@ function render() {
   $("#nav-users").textContent = customers.size || "";
   $("#nav-payments").textContent = data.reported_payments || "";
   $("#nav-inbox").textContent = data.unread_messages || "";
-  renderPaymentMethod(data.payment_settings);
   $("#overview-alerts").hidden = !(data.reported_payments || data.unread_messages);
   $("#overview-alerts").innerHTML = `<strong>${number(data.reported_payments)} payment${data.reported_payments === 1 ? "" : "s"} to review · ${number(data.unread_messages)} unread message${data.unread_messages === 1 ? "" : "s"}</strong><button data-view="${data.reported_payments ? "payments" : "inbox"}">Review activity →</button>`;
   $("#metrics").innerHTML = metric("Total tokens", number(totalTokens), "Input + output tokens", "↗") +
@@ -189,7 +197,7 @@ function render() {
     bar("Output tokens", t.output_tokens, totalTokens, "output") +
     bar("Cached input", t.cached_tokens, t.input_tokens, "cached") +
     bar("Cache writes", t.cache_write_tokens, t.input_tokens, "cached");
-  $("#queue-detail").innerHTML = queue("↗", "Payments to review", "Bank reports and Stars exceptions", data.reported_payments) +
+  $("#queue-detail").innerHTML = queue("↗", "Payments to review", "Bachs orders needing attention", data.reported_payments) +
     queue("▤", "Unread messages", "Customer conversations", data.unread_messages) +
     queue("◉", "Blocked customers", "Access currently restricted", new Set(users.filter(u => u.blocked).map(customerId)).size);
   const top = [...users].sort((a,b) => (b.input_tokens+b.output_tokens) - (a.input_tokens+a.output_tokens)).slice(0,5);
@@ -239,7 +247,12 @@ function renderUsage() {
 }
 
 function renderPayments() {
-  $("#payments-table").innerHTML = data.payments.length ? data.payments.map(p => `<tr><td><strong>${esc(p.reference)}</strong><small>${esc(p.full_name || "Customer " + p.user_id)} · ${esc(channelName(data.users.find(u => u.user_id === p.user_id)))} · ${esc(p.user_id)}</small></td><td>${esc(planName(p.plan_code))}</td><td>${esc(p.currency)} ${esc(p.expected_amount)}</td><td>${p.claimed_amount ? esc(p.currency) + " " + esc(p.claimed_amount) + (Number(p.claimed_amount) < Number(p.expected_amount) ? '<small class="error">Below expected</small>' : "") : "—"}</td><td><span class="badge ${esc(p.status)}">${esc(p.status)}</span><small>${esc(date(p.reported_at || p.created_at))}</small>${p.issue ? `<small class="error">${esc(p.issue)}</small>` : ""}</td><td>${p.status === "reported" ? `<button class="action-link" data-review="${esc(p.reference)}" data-approve="true">Verify &amp; activate</button><button class="action-link danger" data-review="${esc(p.reference)}" data-approve="false">Reject</button>` : p.currency === "XTR" && ["review", "refunded"].includes(p.status) ? `<button class="action-link" data-user="${esc(p.user_id)}">View user →</button><button class="action-link" data-stars-reviewed="${esc(p.reference)}">Mark reviewed</button>` : `<button class="action-link" data-user="${esc(p.user_id)}">View user →</button>`}</td></tr>`).join("") : `<tr><td colspan="6"><p class="empty">Payments will appear here.</p></td></tr>`;
+  $("#payments-table").innerHTML = data.payments.length ? data.payments.map(p => `<tr>
+    <td><strong>${esc(p.full_name || "Customer " + p.user_id)}</strong><small>${esc(p.reference)}</small><small>${esc(p.environment)} · ${date(p.paid_at || p.created_at)}</small></td>
+    <td>${p.code === "vin_check" ? "VIN check" : esc(planName(p.code))}<small>${esc(p.kind)}</small></td>
+    <td>$${esc(p.amount)}</td><td>${p.charged_amount ? esc(p.charged_currency + " " + p.charged_amount) : "—"}</td>
+    <td>${p.fee_usd ? "$" + esc(p.fee_usd) : "—"}</td><td>${esc(p.status)}<small>${esc(p.payment_id || "")}</small></td>
+    </tr>`).join("") : '<tr><td colspan="6">No checkouts yet.</td></tr>';
 }
 function planName(code) { return ({tier1_weekly:"Tier 1 weekly",tier1_monthly:"Tier 1 monthly",tier2_monthly:"Tier 2 monthly",tier3_monthly:"Tier 3 monthly",free:"Free"})[code] || code; }
 
@@ -287,40 +300,22 @@ async function loadAgentModels() {
   }
 }
 
-function fillSettings(settings) {
-  const form = $("#settings-form");
-  for (const [key, value] of Object.entries(settings.payment_settings || {})) {
-    if (form.elements[key]) form.elements[key].value = value;
-  }
-  $("#ngn-prices").innerHTML = Object.entries(settings.ngn_prices || {}).map(([code, price]) =>
-    `<p><strong>${esc(planName(code))}</strong> · ₦${number(price)}</p>`).join("");
-  $("#star-prices").innerHTML = Object.entries(settings.star_prices || {}).map(([code, price]) =>
-    `<p><strong>${esc(planName(code))}</strong> · ${number(price)} Stars</p>`).join("");
-}
-
-function settingsStatus(message, retry = false) {
-  $("#settings-form").hidden = true;
-  $("#settings-loading").hidden = false;
-  $("#settings-status").textContent = message;
-  $("#settings-retry").hidden = !retry;
-}
-
-async function loadPaymentSettings() {
-  const requestId = ++settingsLoadId;
-  settingsStatus("Loading payment settings…");
+async function loadSearchSettings() {
+  const requestId = ++searchSettingsLoadId;
+  $("#search-settings-form").hidden = true;
+  $("#search-settings-status").textContent = "Loading blocked sites…";
+  $("#search-settings-retry").hidden = true;
   try {
-    const settings = await api("/api/payment-settings");
-    if (requestId !== settingsLoadId) return;
-    if (!settings.payment_settings || !settings.ngn_prices || !settings.star_prices) {
-      throw new Error("The payment settings response was incomplete.");
-    }
-    fillSettings(settings);
-    if (data) data.payment_settings = settings.payment_settings;
-    renderPaymentMethod(settings.payment_settings);
-    $("#settings-loading").hidden = true;
-    $("#settings-form").hidden = false;
+    const result = await api("/api/search-settings");
+    if (requestId !== searchSettingsLoadId) return;
+    $("#blocked-sites").value = result.blocked_sites.join("\n");
+    $("#search-settings-status").textContent = "";
+    $("#search-settings-form").hidden = false;
   } catch (error) {
-    if (requestId === settingsLoadId) settingsStatus("Could not load payment settings. " + error.message, true);
+    if (requestId === searchSettingsLoadId) {
+      $("#search-settings-status").textContent = error.message;
+      $("#search-settings-retry").hidden = false;
+    }
     throw error;
   }
 }
@@ -365,36 +360,19 @@ $("#login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget, button = form.querySelector("button"), fields = new FormData(form);
   button.disabled = true; $("#login-error").textContent = "";
-  try { const result = await api("/api/login", {username:fields.get("username"), password:fields.get("password")}); csrf = result.csrf; form.reset(); showApp(); }
-  catch (error) { $("#login-error").textContent = error.message; return; }
+  try {
+    const result = await api("/api/login", {username:fields.get("username"), password:fields.get("password")});
+    form.reset();
+    await showApp(result.csrf, true);
+  }
+  catch (error) { $("#login-error").textContent = error.message; }
   finally { button.disabled = false; }
-  try { await refresh(); } catch (error) { toast(error.message, true); }
 });
 document.addEventListener("click", async (event) => {
   const nav = event.target.closest("[data-view]");
   if (nav) { view(nav.dataset.view); return; }
   const user = event.target.closest("[data-user]");
   if (user) { await perform(user, () => openUser(user.dataset.user)); return; }
-  const starsReview = event.target.closest("[data-stars-reviewed]");
-  if (starsReview) {
-    if (!window.confirm("Mark this payment issue reviewed? This does not change the customer's plan or refund a payment.")) return;
-    await perform(starsReview, async () => { await api("/api/payments/stars-reviewed", {reference:starsReview.dataset.starsReviewed}); await refresh(); toast("Payment issue marked reviewed."); });
-    return;
-  }
-  const review = event.target.closest("[data-review]");
-  if (review) {
-    const payment = data.payments.find(p => p.reference === review.dataset.review), approve = review.dataset.approve === "true";
-    const prompt = approve ? `Have you checked your bank statement for ${payment.reference} and confirmed ${payment.currency} ${payment.claimed_amount} was received? This will activate ${planName(payment.plan_code)}.` : `Reject the reported payment ${payment.reference}? No plan will be activated.`;
-    if (!window.confirm(prompt)) return;
-    await perform(review, async () => {
-      const result = await api("/api/payments/review", {reference:payment.reference,approve});
-      const decision = approve ? "Payment verified and plan activated." : "Payment report rejected.";
-      const notification = result.notification_sent ? "Customer notified." : "Customer notification could not be confirmed. Contact them from their profile.";
-      try { await refresh(); }
-      catch (_) { toast(`${decision} ${notification} Refresh the page to update the dashboard.`, true); return; }
-      toast(`${decision} ${notification}`, !result.notification_sent);
-    });
-  }
 });
 $("#user-search").addEventListener("input", renderUsers);
 $("#usage-filter").addEventListener("change", renderUsage);
@@ -404,7 +382,8 @@ $("#save-customer-name").addEventListener("click", (event) => perform(event.curr
   await refresh(); toast("Customer name updated.");
 }));
 $("#grant-button").addEventListener("click", (event) => perform(event.currentTarget, async () => {
-  await api("/api/grant", {user_id:currentUser,plan:$("#grant-plan").value}); await refresh(); toast("Plan access updated. No payment was recorded.");
+  const result = await api("/api/grant", {user_id:currentUser,plan:$("#grant-plan").value}); await refresh();
+  toast(result.kind === "queued" ? `Plan queued to start ${date(result.starts_at)}. No payment was recorded.` : "Plan access updated. No payment was recorded.");
 }));
 $("#block-button").addEventListener("click", (event) => perform(event.currentTarget, async () => {
   const user = data.users.find(u => u.user_id === currentUser), blocked = !user.blocked;
@@ -416,23 +395,6 @@ $("#send-message").addEventListener("click", (event) => perform(event.currentTar
   catch (error) { await refresh(); throw error; }
   $("#message-text").value = ""; await refresh(); toast("Message sent to the customer’s chat.");
 }));
-$("#settings-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  const form = event.currentTarget, button = form.querySelector("button[type=submit]");
-  const values = Object.fromEntries(new FormData(form));
-  perform(button, async () => {
-    try { await api("/api/payment-settings", values); }
-    catch (error) {
-      if (!error.status || error.status >= 500) {
-        settingsStatus("Could not confirm whether the settings were saved. Retry to load the latest values before saving again.", true);
-      }
-      throw error;
-    }
-    try { await loadPaymentSettings(); toast("Payment settings saved."); }
-    catch (_) { settingsStatus("Settings were saved, but the page could not refresh. Retry to load the latest values.", true); }
-  });
-});
-$("#settings-retry").addEventListener("click", (event) => perform(event.currentTarget, loadPaymentSettings));
 $("#model-settings-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const button = event.currentTarget.querySelector("button[type=submit]");
@@ -457,6 +419,17 @@ $("#model-settings-form").addEventListener("submit", (event) => {
   });
 });
 $("#model-settings-retry").addEventListener("click", (event) => perform(event.currentTarget, loadAgentModels));
+$("#search-settings-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button[type=submit]");
+  perform(button, async () => {
+    const blocked_sites = $("#blocked-sites").value.split(/[\n,]+/).map(site => site.trim()).filter(Boolean);
+    const result = await api("/api/search-settings", {blocked_sites});
+    $("#blocked-sites").value = result.blocked_sites.join("\n");
+    toast("Blocked sites saved.");
+  });
+});
+$("#search-settings-retry").addEventListener("click", (event) => perform(event.currentTarget, loadSearchSettings));
 $("#log-level-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const button = event.currentTarget.querySelector("button[type=submit]");
@@ -516,8 +489,7 @@ $("#log-newer").addEventListener("click", async (event) => {
   finally { button.disabled = !logCursors.length; }
 });
 $("#refresh").addEventListener("click", (event) => perform(event.currentTarget, async () => {
-  if (activeView === "settings") { await loadPaymentSettings(); toast("Payment settings refreshed."); }
-  else if (activeView === "models") { await loadAgentModels(); toast("Model settings refreshed."); }
+  if (activeView === "models") { await loadAgentModels(); toast("Model settings refreshed."); }
   else if (activeView === "logs") { logCursors = []; await loadLogs(true); toast("Logs refreshed."); }
   else if (activeView === "marketing") { await loadMarketing(); toast("Campaign results refreshed."); }
   else { await refresh(); toast("Dashboard refreshed."); }
@@ -529,9 +501,8 @@ $("#date-label").textContent = new Intl.DateTimeFormat("en-NG", {dateStyle:"medi
 (async () => {
   let session;
   try { session = await api("/api/session"); }
-  catch (error) { showLogin(); toast(error.message, true); return; }
+  catch (error) { showLogin(error.message); return; }
   if (!session.authenticated) { showLogin(); return; }
-  csrf = session.csrf; showApp();
-  try { await refresh(); } catch (error) { toast(error.message, true); }
+  await showApp(session.csrf);
 })();
 setInterval(() => { if (csrf && !document.hidden) refresh().catch(() => {}); }, 30000);

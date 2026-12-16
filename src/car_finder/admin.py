@@ -39,9 +39,13 @@ def main() -> int:
         plan = PLANS[args.plan]
         now = datetime.now(timezone.utc)
         expires = now + timedelta(days=args.days) if args.days is not None else plan_expiry(plan, now)
-        Accounts(db).set_plan(args.user_id, plan.code, expires, source="manual admin grant")
-        print(f"Granted {plan.name} to Telegram user {args.user_id}. "
-              + (f"Expires {expires.isoformat()}." if expires else "No expiry."))
+        result = Accounts(db).set_plan(args.user_id, plan.code, expires, source="manual admin grant",
+                                       extend_by_plan=args.days is None)
+        if result["kind"] == "queued":
+            print(f"Queued {plan.name} for Telegram user {args.user_id}: {result['starts_at']} to {result['expires_at']}.")
+        else:
+            print(f"Granted {plan.name} to Telegram user {args.user_id}. "
+                  + (f"Expires {result['expires_at']}." if result["expires_at"] else "No expiry."))
         print("No payment was collected by this command.")
         return 0
     if args.days <= 0:

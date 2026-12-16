@@ -1,3 +1,4 @@
+from payment_fixtures import Provider, seed_legacy
 import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -59,7 +60,7 @@ class VinCommandTests(unittest.IsolatedAsyncioTestCase):
             accounts.get_or_create(42, 42)
             accounts.save_name(42, None)
             accounts.save_email(42, "customer@example.com")
-            accounts.set_plan(42, "tier1_weekly", datetime.now(timezone.utc) + timedelta(days=1))
+            seed_legacy(accounts, 42, "tier1_weekly", datetime.now(timezone.utc) + timedelta(days=1))
             checker, bot = FakeChecker(), Bot()
             inbox.ingest([update(1, "/vin " + VIN)])
             task = asyncio.create_task(worker(inbox, ConversationService(object(), accounts=accounts, vin_checker=checker), bot))
@@ -89,16 +90,15 @@ class VinCommandTests(unittest.IsolatedAsyncioTestCase):
                 _, response = await service.respond(update(1, command))
                 self.assertIn("17-character", response)
             _, response = await service.respond(update(2, "/vin " + VIN))
-            self.assertIn("VIN checks are available on paid plans", response)
-            self.assertIn("/plans", response)
-            accounts.set_plan(42, "tier1_weekly", datetime.now(timezone.utc) - timedelta(seconds=1))
-            self.assertIn("VIN checks are available on paid plans", (await service.respond(update(4, "/vin " + VIN)))[1])
-            accounts.set_plan(42, "tier2_monthly", datetime.now(timezone.utc) + timedelta(days=1))
+            self.assertIn("no VIN checks remaining", response)
+            seed_legacy(accounts, 42, "tier1_weekly", datetime.now(timezone.utc) - timedelta(seconds=1))
+            self.assertIn("no VIN checks remaining", (await service.respond(update(4, "/vin " + VIN)))[1])
+            seed_legacy(accounts, 42, "tier2_monthly", datetime.now(timezone.utc) + timedelta(days=1))
             accounts.set_blocked(42, True)
             self.assertIn("blocked", (await service.respond(update(5, "/vin " + VIN)))[1])
             self.assertEqual(checker.calls, [])
 
-    async def test_all_paid_plans_can_check_a_vin_without_calling_the_search_agent(self):
+    async def test_search_plans_with_separate_vin_credit_can_check_a_vin_without_calling_the_search_agent(self):
         with TemporaryDirectory() as directory:
             accounts = Accounts(Database(Path(directory) / "bot.db"))
             accounts.get_or_create(42, 42)
@@ -112,6 +112,7 @@ class VinCommandTests(unittest.IsolatedAsyncioTestCase):
                 accounts.save_name(user, None)
                 accounts.save_email(user, "customer@example.com")
                 accounts.set_plan(user, plan, datetime.now(timezone.utc) + timedelta(days=1))
+                Provider(accounts).pay(user, "vin_check")
                 _, response = await service.respond(update(number, "/vin@CarBot " + VIN.lower(), user=user))
                 self.assertIn("History report for " + VIN, response.text)
                 service.finish_delivery(response, delivered=True)
@@ -131,7 +132,7 @@ class VinCommandTests(unittest.IsolatedAsyncioTestCase):
             accounts.get_or_create(42, 42)
             accounts.save_name(42, None)
             accounts.save_email(42, "customer@example.com")
-            accounts.set_plan(42, "tier1_weekly", datetime.now(timezone.utc) + timedelta(days=1))
+            seed_legacy(accounts, 42, "tier1_weekly", datetime.now(timezone.utc) + timedelta(days=1))
 
             class ExpiringChecker:
                 async def check(self, vin, *, request_id=None):
@@ -149,7 +150,7 @@ class VinCommandTests(unittest.IsolatedAsyncioTestCase):
             accounts.get_or_create(42, 42)
             accounts.save_name(42, None)
             accounts.save_email(42, "customer@example.com")
-            accounts.set_plan(42, "tier1_weekly", datetime.now(timezone.utc) + timedelta(days=1))
+            seed_legacy(accounts, 42, "tier1_weekly", datetime.now(timezone.utc) + timedelta(days=1))
 
             class EmptyChecker:
                 async def check(self, vin, *, request_id=None):
@@ -168,7 +169,7 @@ class VinCommandTests(unittest.IsolatedAsyncioTestCase):
             for number in range(6):
                 self.assertTrue(accounts.reserve_vin(42, f"used-{number}"))
                 accounts.finish_vin(f"used-{number}", delivered=True)
-            self.assertIn("allowance of 7 VIN checks", (await service.respond(update(4, "/vin " + VIN)))[1])
+            self.assertIn("no VIN checks remaining", (await service.respond(update(4, "/vin " + VIN)))[1])
 
     async def test_goodcar_empty_response_does_not_consume_paid_vin_quota(self):
         calls = []
@@ -184,7 +185,7 @@ class VinCommandTests(unittest.IsolatedAsyncioTestCase):
             accounts.get_or_create(42, 42)
             accounts.save_name(42, None)
             accounts.save_email(42, "customer@example.com")
-            accounts.set_plan(42, "tier1_weekly", datetime.now(timezone.utc) + timedelta(days=1))
+            seed_legacy(accounts, 42, "tier1_weekly", datetime.now(timezone.utc) + timedelta(days=1))
             async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle), trust_env=False) as http:
                 checker = GoodCarClient(database, "test", client=http)
                 service = ConversationService(object(), accounts=accounts, vin_checker=checker)
@@ -199,8 +200,39 @@ class VinCommandTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(accounts.reserve_vin(42, f"used-{number}"))
                     accounts.finish_vin(f"used-{number}", delivered=True)
                 _, denied = await service.respond(update(3, "/vin " + VIN))
-                self.assertIn("allowance of 7 VIN checks", denied)
+                self.assertIn("no VIN checks remaining", denied)
                 self.assertEqual(len(calls), 2)
+
+    async def test_tier3_only_spends_paid_vin_credits_including_old_unlimited_records(self):
+        for source in ("bachs", "legacy", "null_segment"):
+            with self.subTest(source=source), TemporaryDirectory() as directory:
+                accounts = Accounts(Database(Path(directory) / "bot.db"))
+                accounts.get_or_create(42, 42)
+                accounts.save_name(42, None)
+                accounts.save_email(42, "customer@example.com")
+                provider = Provider(accounts)
+                if source == "legacy":
+                    seed_legacy(accounts, 42, "tier3_monthly", datetime.now(timezone.utc) + timedelta(days=7))
+                else:
+                    provider.pay(42, "tier3_monthly")
+                    if source == "null_segment":
+                        with accounts.db.transaction(write=True) as q:
+                            q.execute("UPDATE subscription_segments SET vin_limit=NULL WHERE user_id=42")
+                checker = FakeChecker()
+                service = ConversationService(object(), accounts=accounts, vin_checker=checker)
+                _, profile = await service.respond(update(1, "/profile"))
+                self.assertIn("Search results: Unlimited", profile)
+                self.assertIn("VIN checks remaining: 0", profile)
+                self.assertNotIn("VIN checks: Unlimited", profile)
+                self.assertIn("no VIN checks remaining", (await service.respond(update(2, "/vin " + VIN)))[1])
+                self.assertEqual(checker.calls, [])
+                provider.pay(42, "vin_check")
+                self.assertIn("VIN checks remaining: 1", (await service.respond(update(3, "/profile")))[1])
+                _, response = await service.respond(update(4, "/vin " + VIN))
+                service.finish_delivery(response, delivered=True)
+                self.assertIn("VIN checks remaining: 0", (await service.respond(update(5, "/profile")))[1])
+                self.assertIn("no VIN checks remaining", (await service.respond(update(6, "/vin " + VIN)))[1])
+                self.assertEqual(checker.calls, [VIN])
 
     async def test_profile_shows_search_and_vin_allowances(self):
         with TemporaryDirectory() as directory:
@@ -213,14 +245,14 @@ class VinCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Search results remaining today: 1", profile)
             self.assertIn("VIN checks remaining: 0", profile)
             expiry = datetime.now(timezone.utc) + timedelta(days=7)
-            accounts.set_plan(42, "tier1_weekly", expiry)
+            seed_legacy(accounts, 42, "tier1_weekly", expiry)
             for number in range(2):
                 self.assertTrue(accounts.reserve_vin(42, f"profile-vin-{number}"))
                 accounts.finish_vin(f"profile-vin-{number}", delivered=True)
             _, profile = await service.respond(update(2, "/profile"))
             self.assertIn("VIN checks remaining: 5", profile)
             self.assertNotIn("VIN checks remaining today", profile)
-            accounts.set_plan(42, "tier1_weekly", expiry + timedelta(days=7))
+            seed_legacy(accounts, 42, "tier1_weekly", expiry + timedelta(days=7))
             _, profile = await service.respond(update(3, "/profile"))
             self.assertIn("VIN checks remaining: 5", profile)
             expected = expiry.astimezone(accounts.timezone).strftime("%d %b %Y at %H:%M %Z")

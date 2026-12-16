@@ -5,11 +5,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import importlib.util
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import tarfile
 import unittest
+
+from dotenv import dotenv_values
 
 from car_finder.config import Settings
 from car_finder.database import Database
@@ -90,6 +93,70 @@ class DeploymentTests(unittest.TestCase):
         self.assertTrue(all("CREATE TABLE" in statement for statement in database.statements))
         self.assertTrue(all("UPDATE telegram_inbox" not in statement for statement in database.statements))
 
+    def test_server_template_keeps_production_defaults(self):
+        template = dotenv_values(ROOT / "deploy/nextline.env.example", interpolate=False)
+        self.assertEqual(template["CAR_FINDER_REQUIRE_MYSQL"], "true")
+        self.assertEqual(template["MYSQL_PORT"], "23306")
+        self.assertEqual(template["ADMIN_PORT"], "8082")
+        self.assertEqual(template["WEBSITE_PORT"], "8000")
+        self.assertEqual(template["ADMIN_COOKIE_SECURE"], "true")
+        self.assertEqual(template["WEBSITE_COOKIE_SECURE"], "true")
+        self.assertEqual(template["BACHS_ENVIRONMENT"], "disabled")
+        self.assertNotIn("BACHS_LOCAL_TEST_EVENTS", template)
+        self.assertEqual(template["TELEGRAM_POLLING_ENABLED"], "true")
+        self.assertEqual(template["VIN_REPORT_REUSE_DAYS"], "30")
+        self.assertIn("CLOUDFLARE_EMAIL_ACCOUNT_ID", template)
+        self.assertIn("VINAUDIT_API_KEY", template)
+
+    def test_deploy_check_is_offline_and_reports_only_key_names(self):
+        with TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            (project / "deploy").mkdir()
+            for name in ("deploy.sh", ".env.example", "deploy/nextline.env.example"):
+                shutil.copy2(ROOT / name, project / name)
+            for name in ("ssh", "copy-code.sh"):
+                stub = project / name
+                stub.write_text('#!/bin/sh\ntouch contacted-server\nexit 1\n')
+                stub.chmod(0o755)
+            env = dict(os.environ, PATH=f"{project}:{os.environ['PATH']}")
+            template = project / "deploy/nextline.env.example"
+            original = template.read_text()
+            for content, error in (
+                (original, None),
+                (original.replace("VIN_REPORT_REUSE_DAYS=30\n", ""), "VIN_REPORT_REUSE_DAYS"),
+                (original + "ADMIN_PORT=8082\n", "ADMIN_PORT"),
+                (original + "MYSQL_ROOT_PASSWORD=\n", "MYSQL_ROOT_PASSWORD"),
+                (original.replace("OPENAI_API_KEY=", "OPENAI_API_KEY=private-value"), "OPENAI_API_KEY"),
+            ):
+                with self.subTest(error=error):
+                    template.write_text(content)
+                    result = subprocess.run([str(project / "deploy.sh"), "--check"], cwd=project,
+                                            env=env, capture_output=True, text=True)
+                    self.assertFalse((project / "contacted-server").exists())
+                    self.assertNotIn("private-value", result.stdout + result.stderr)
+                    if error:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(error, result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_release_archive_only_includes_the_public_server_template(self):
+        with TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            for name in ("pyproject.toml", "uv.lock", "README.md", "docs/bachs.md", "copy-code.sh",
+                         "deploy/nextline.env.example", ".env", ".env.sample", "deploy/nextline.env",
+                         "deploy/nextline.env.local", "src/module/.env", "scripts/other.env.example"):
+                path = project / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture")
+            script = project / "scripts/package_deploy.sh"
+            shutil.copy2(ROOT / "scripts/package_deploy.sh", script)
+            output = Path(tmp) / "release.tar.gz"
+            subprocess.run(["bash", str(script), str(output)], check=True, capture_output=True)
+            with tarfile.open(output) as archive:
+                self.assertEqual([name for name in archive.getnames() if ".env" in name],
+                                 ["deploy/nextline.env.example"])
+
     def test_release_archive_excludes_secrets_and_local_data(self):
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "nextline.tar.gz"
@@ -99,6 +166,11 @@ class DeploymentTests(unittest.TestCase):
                 names = archive.getnames()
             self.assertIn("src/car_finder/init_db.py", names)
             self.assertIn("copy-code.sh", names)
+            self.assertIn("uv.lock", names)
+            self.assertIn("docs/bachs.md", names)
+            self.assertIn("src/car_finder/payments.py", names)
+            self.assertNotIn("src/car_finder/stars.py", names)
+            self.assertNotIn("src/car_finder/payment_options.py", names)
             self.assertIn("deploy/systemd/nextline-admin.service", names)
             self.assertIn("deploy/systemd/nextline-sqlite-import.service", names)
             self.assertIn("deploy/nextline.env.example", names)

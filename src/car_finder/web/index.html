@@ -14,7 +14,8 @@
     <div class="login-copy"><p class="eyebrow">WELCOME BACK</p><h1>Your operations,<br><em>in one place.</em></h1><p>Sign in to manage your customers, payments and conversations.</p></div>
     <form id="login-form" class="stack">
       <label>Username<input name="username" autocomplete="username" required></label>
-      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" aria-describedby="password-warning" required></label>
+      <small id="password-warning">Five consecutive incorrect passwords will permanently lock your account.</small>
       <button class="button primary" type="submit">Sign in <span>↗</span></button>
       <p id="login-error" class="error" role="alert"></p>
     </form>
@@ -35,9 +36,9 @@
       <button class="nav-item" data-view="inbox"><span class="nav-icon">▤</span> Inbox <span id="nav-inbox" class="nav-count alert-count"></span></button>
       <button class="nav-item" data-view="logs"><span class="nav-icon">≡</span> Application logs</button>
       <button class="nav-item" data-view="models"><span class="nav-icon">✳</span> Agent models</button>
-      <button class="nav-item" data-view="settings"><span class="nav-icon">⚙</span> Payment settings</button>
+      <button class="nav-item" data-view="search-settings"><span class="nav-icon">⊘</span> Blocked sites</button>
     </nav>
-    <div class="sidebar-bottom"><div class="sidebar-note"><span>●</span><div><strong id="sidebar-payment-method">Bank transfer</strong><small id="sidebar-payment-detail">Payments require verification</small></div></div><button id="logout" class="logout">Sign out ↗</button></div>
+    <div class="sidebar-bottom"><div class="sidebar-note"><span>●</span><div><strong id="sidebar-payment-method">Bachs checkout</strong><small id="sidebar-payment-detail">Automatic confirmation</small></div></div><button id="logout" class="logout">Sign out ↗</button></div>
   </aside>
   <main class="workspace">
     <header class="topbar"><span>CAR FINDER <span class="separator">/</span> <span id="breadcrumb">OVERVIEW</span></span><div class="top-actions"><span id="date-label"></span><button id="refresh" class="icon-button" aria-label="Refresh">↻</button><button id="logout-top" class="text-button">Sign out</button></div></header>
@@ -83,8 +84,8 @@
       </section>
 
       <section id="view-payments" class="view" hidden>
-        <div class="page-heading"><div><p class="eyebrow">CUSTOMER PAYMENTS</p><h1>Payments<span class="accent">.</span></h1><p>Verify bank transfers against your statement. Telegram Stars activate plans automatically.</p></div></div>
-        <div class="panel"><div class="table-toolbar"><div><h2>Payment history</h2><p class="muted">Payments needing attention appear first.</p></div><span class="legend-dot">BANK &amp; STARS</span></div><div class="table-wrap"><table><thead><tr><th>Reference / customer</th><th>Plan</th><th>Expected</th><th>Paid / reported</th><th>Status</th><th>Action</th></tr></thead><tbody id="payments-table"></tbody></table></div></div>
+        <div class="page-heading"><div><p class="eyebrow">CUSTOMER PAYMENTS</p><h1>Payments<span class="accent">.</span></h1><p>Bachs confirms payments automatically. Check any flagged orders against the Bachs dashboard.</p></div></div>
+        <div class="panel"><div class="table-toolbar"><div><h2>Payment history</h2><p class="muted">Payments needing attention appear first.</p></div><span class="legend-dot">BACHS</span></div><div class="table-wrap"><table><thead><tr><th>Reference / customer</th><th>Product</th><th>Total</th><th>Charged</th><th>Fee</th><th>Status</th></tr></thead><tbody id="payments-table"></tbody></table></div></div>
       </section>
 
       <section id="view-inbox" class="view" hidden>
@@ -121,14 +122,20 @@
         </div>
       </section>
 
-      <section id="view-settings" class="view" hidden>
-        <div class="page-heading"><div><p class="eyebrow">HOW CUSTOMERS PAY</p><h1>Payment settings<span class="accent">.</span></h1><p>Choose one payment method. Existing payment records and bank details are kept when you switch.</p></div></div>
-        <div id="settings-loading" class="panel"><p id="settings-status" class="muted" role="status">Loading payment settings…</p><button id="settings-retry" class="button secondary" type="button" hidden>Retry</button></div>
-        <form id="settings-form" class="settings-grid" hidden>
-          <section class="panel"><p class="eyebrow">PAYMENT METHOD</p><h2>Choose how customers pay</h2><p class="muted form-intro">Bank transfers require your verification. Stars payments activate plans automatically.</p><label>Active method<select name="payment_method"><option value="bank">Bank transfer</option><option value="stars">Telegram Stars</option></select></label><h2>Bank accounts</h2><p class="muted form-intro">Enter the bank, account name and account number. Include SWIFT or routing details for USD if needed.</p><label>NGN account<textarea name="ngn_bank" rows="6" placeholder="Bank name&#10;Account name&#10;Account number"></textarea></label><label>USD account<textarea name="usd_bank" rows="6" placeholder="Bank name&#10;Account name&#10;Account number&#10;SWIFT / routing details"></textarea></label></section>
-          <section class="panel"><p class="eyebrow">BANK TRANSFER PRICING</p><h2>NGN prices</h2><div id="ngn-prices"></div><h2>USD prices</h2><p class="muted form-intro">Initially calculated at ₦1,250 per USD. Leave a price blank to disable USD transfers for that plan.</p><label>Tier 1 · weekly <span class="input-prefix">$</span><input name="usd_tier1_weekly" inputmode="decimal" placeholder="0.00"></label><label>Tier 1 · monthly <span class="input-prefix">$</span><input name="usd_tier1_monthly" inputmode="decimal" placeholder="0.00"></label><label>Tier 2 · monthly <span class="input-prefix">$</span><input name="usd_tier2_monthly" inputmode="decimal" placeholder="0.00"></label><label>Tier 3 · monthly <span class="input-prefix">$</span><input name="usd_tier3_monthly" inputmode="decimal" placeholder="0.00"></label><p class="eyebrow">TELEGRAM STARS PRICING</p><div id="star-prices"></div><button class="button primary" type="submit">Save payment settings ↗</button></section>
-        </form>
+      <section id="view-search-settings" class="view" hidden>
+        <div class="page-heading"><div><p class="eyebrow">SEARCH CONTROLS</p><h1>Blocked sites<span class="accent">.</span></h1><p>Exclude sites from Telegram, website and scheduled search results.</p></div></div>
+        <div class="panel">
+          <h2>Sites to exclude</h2>
+          <p class="muted form-intro">Enter one domain or URL per line. Each domain also blocks its subdomains. Leave the list empty to clear it. Changes apply to new searches.</p>
+          <p id="search-settings-status" class="muted" role="status">Loading blocked sites…</p>
+          <button id="search-settings-retry" class="button secondary" type="button" hidden>Retry</button>
+          <form id="search-settings-form" hidden>
+            <label>Blocked domains<textarea id="blocked-sites" rows="8" placeholder="example.com&#10;another-site.com"></textarea></label>
+            <button class="button primary" type="submit">Save blocked sites ↗</button>
+          </form>
+        </div>
       </section>
+
     </div>
   </main>
 </div>

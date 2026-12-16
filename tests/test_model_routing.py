@@ -34,14 +34,14 @@ class ModelRoutingTests(unittest.TestCase):
             self.assertEqual(finder.criteria_agent.model, models.criteria)
             self.assertEqual(finder.conversation_agent.model, models.conversation)
             self.assertEqual(finder.agent.model, models.search)
-            self.assertEqual(finder.photo_agent.model, models.photo_search)
-            self.assertEqual(finder.location_agent.model, models.location)
+            self.assertNotIn("location", finder._agent_snapshot())
             self.assertEqual(finder.schedule_agent.model, models.schedule)
             for agent in (finder.criteria_agent, finder.conversation_agent, finder.schedule_agent):
                 self.assertFalse(agent.tools)
-            for agent in (finder.agent, finder.photo_agent, finder.location_agent):
+            for agent in (finder.agent,):
                 self.assertTrue(any(type(tool).__name__ == "WebSearchTool" for tool in agent.tools))
-            self.assertIsNone(finder.photo_agent.tools[0].search_content_types)
+                self.assertEqual(agent.tools[0].search_content_types, ["text"])
+                self.assertEqual(agent.model_settings.tool_choice, "required")
 
     def test_legacy_model_and_role_overrides_are_respected(self):
         env = {**ENV, "OPENAI_MODEL": "legacy-custom-model", "OPENAI_SEARCH_MODEL": "gpt-6.2-sol",
@@ -50,12 +50,10 @@ class ModelRoutingTests(unittest.TestCase):
         self.assertEqual(settings.agent_models.search, "gpt-6.2-sol")
         self.assertEqual(settings.agent_models.schedule, "gpt-6-luna")
         self.assertEqual(settings.agent_models.criteria, "legacy-custom-model")
-        self.assertEqual(settings.agent_models.photo_search, "legacy-custom-model")
         self.assertEqual(settings.model, "gpt-6.2-sol")
         with TemporaryDirectory() as directory:
             legacy = CarFinderAgent(str(Path(directory) / "test.db"), "custom-model")
             self.assertEqual(legacy.schedule_agent.model, "custom-model")
-            self.assertEqual(legacy.photo_agent.model, "custom-model")
 
     def test_former_astra_default_upgrades_to_cheaper_defaults(self):
         settings = Settings.from_env({**ENV, "OPENAI_MODEL": "gpt-6.2-astra"})
@@ -66,9 +64,14 @@ class ModelRoutingTests(unittest.TestCase):
         self.assertEqual(selected.agent_models.schedule, "gpt-6-luna")
 
     def test_empty_model_configuration_is_rejected(self):
-        for key in ("OPENAI_MODEL", "OPENAI_CRITERIA_MODEL", "OPENAI_PHOTO_SEARCH_MODEL"):
+        for key in ("OPENAI_MODEL", "OPENAI_CRITERIA_MODEL", "OPENAI_SEARCH_MODEL"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 Settings.from_env({**ENV, key: "  "})
+
+    def test_retired_location_and_turn_settings_do_not_break_startup(self):
+        settings = Settings.from_env({**ENV, "OPENAI_LOCATION_MODEL": " ",
+                                      "CAR_FINDER_MAX_AGENT_TURNS": "obsolete"})
+        self.assertEqual(settings.agent_models, AgentModels())
 
     def test_standard_rates_and_long_context_pricing(self):
         self.assertEqual(usage_for_responses("gpt-6-luna", [response(search=True)]).estimated_usd,
@@ -99,10 +102,19 @@ class ModelRoutingTests(unittest.TestCase):
             db = Database(Path(directory) / "models.db")
             admin_store = AgentModelStore(db)
             worker_store = AgentModelStore(db)
-            admin_store.save({"search": "gpt-6-luna", "photo_search": "gpt-6.2-astra"})
+            with db.transaction(write=True) as q:
+                q.execute("INSERT INTO agent_model_settings(role, model, updated_at) VALUES (?, ?, ?)",
+                          ("photo_search", "legacy-model", "2026-01-01"))
+                q.execute("INSERT INTO agent_model_settings(role, model, updated_at) VALUES (?, ?, ?)",
+                          ("location", "legacy-model", "2026-01-01"))
+            described = admin_store.describe(AgentModels())
+            self.assertNotIn("photo_search", described["models"])
+            self.assertNotIn("photo_search", [role["id"] for role in described["roles"]])
+            self.assertNotIn("location", described["models"])
+            self.assertNotIn("location", [role["id"] for role in described["roles"]])
+            admin_store.save({"search": "gpt-6-luna", "schedule": "gpt-6.2-astra"})
             worker = worker_store.resolve(AgentModels())
-            self.assertEqual((worker.search, worker.photo_search, worker.schedule),
-                             ("gpt-6-luna", "gpt-6.2-astra", "gpt-6-luna"))
+            self.assertEqual((worker.search, worker.schedule), ("gpt-6-luna", "gpt-6.2-astra"))
             with self.assertRaises(ValueError):
                 admin_store.save({"search": "gpt-6.2-sol", "schedule": "not-a-model"})
             self.assertEqual(worker_store.resolve(AgentModels()).search, "gpt-6-luna")
@@ -115,16 +127,14 @@ class ModelRoutingTests(unittest.TestCase):
             store = AgentModelStore(db)
             finder = CarFinderAgent(db.target, "legacy", database=db, models=AgentModels(), model_store=store)
             before = finder._agent_snapshot()
-            store.save({"search": "gpt-6-luna", "photo_search": "gpt-6-luna", "location": "gpt-6.2-astra",
-                        "schedule": "gpt-6.1-terra"})
+            store.save({"search": "gpt-6-luna", "schedule": "gpt-6.1-terra"})
             after = finder._agent_snapshot()
             self.assertEqual(before["search"].model, "gpt-6.1-terra")
             self.assertEqual(after["search"].model, "gpt-6-luna")
-            self.assertEqual(after["photo_search"].model, "gpt-6-luna")
-            self.assertEqual(after["location"].model, "gpt-6.2-astra")
+            self.assertNotIn("location", after)
             self.assertEqual(after["schedule"].model, "gpt-6.1-terra")
             self.assertEqual(before["search"].model, "gpt-6.1-terra")
-            self.assertTrue(after["photo_search"].tools)
+            self.assertTrue(after["search"].tools)
 
 
 class UsageByModelTests(unittest.IsolatedAsyncioTestCase):

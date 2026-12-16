@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import httpx2
 import logging
+import re
 import time
+from urllib.parse import urlsplit
 
 from car_finder.app_logging import TRACE
+from car_finder.delivery import clean_listing_citations
 
 log = logging.getLogger(__name__)
 
@@ -51,39 +54,63 @@ class TelegramClient:
 
     async def get_updates(self, offset: int) -> list[dict]:
         result = await self._call("getUpdates", {
-            "offset": offset, "timeout": 25, "allowed_updates": ["message", "pre_checkout_query"],
+            "offset": offset, "timeout": 25, "allowed_updates": ["message"],
         })
         if not isinstance(result, list):
             raise TelegramError("getUpdates")
         return result
 
-    async def send_message(self, chat_id: int, text: str) -> None:
-        await self._call("sendMessage", {
+    async def send_message(self, chat_id: int, text: str, *, entities: list[dict] | None = None,
+                           reply_markup: dict | None = None) -> None:
+        payload = {
             "chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True},
-        })
+        }
+        if entities:
+            payload["entities"] = entities
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        await self._call("sendMessage", payload)
 
     async def typing(self, chat_id: int) -> None:
         await self._call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
 
-    async def send_photo(self, chat_id: int, url: str, caption: str) -> None:
-        captions = split_message(caption, limit=1024)
-        await self._call("sendPhoto", {
-            "chat_id": chat_id, "photo": url, "caption": captions[0] if captions else "",
-        })
 
-    async def send_invoice(self, chat_id: int, invoice: dict) -> None:
-        await self._call("sendInvoice", {
-            "chat_id": chat_id, "title": invoice["title"], "description": invoice["description"],
-            "payload": invoice["payload"], "currency": "XTR",
-            "prices": [{"label": invoice["title"], "amount": invoice["amount"]}],
-            "start_parameter": "plans",
-        })
-
-    async def answer_pre_checkout(self, query_id: str, *, ok: bool, error: str = "") -> None:
-        data = {"pre_checkout_query_id": query_id, "ok": ok}
-        if not ok:
-            data["error_message"] = error or "This invoice cannot be paid. Please request a new one with /stars."
-        await self._call("answerPreCheckoutQuery", data)
+def listing_message(text: str, listings: list[dict[str, str]]) -> tuple[str, list[dict], dict | None]:
+    """Replace standalone listing URLs with Telegram links and copy buttons."""
+    text = clean_listing_citations(text, listings)
+    numbered = {}
+    for number, item in enumerate(listings, 1):
+        if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+            continue
+        url = item["url"]
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+                continue
+            numbered[url] = (number, parsed.hostname.removeprefix("www."))
+        except ValueError:
+            continue
+    if not numbered:
+        return text, [], None
+    pattern = re.compile(r"(?m)^(?:" + "|".join(re.escape(url) for url in sorted(numbered, key=len, reverse=True)) + r")$")
+    output, entities, rows = [], [], []
+    position = offset = 0
+    for match in pattern.finditer(text):
+        before = text[position:match.start()]
+        output.append(before)
+        offset += len(before.encode("utf-16-le")) // 2
+        url = match.group()
+        number, host = numbered[url]
+        label = f"View listing on {host}"
+        output.append(label)
+        length = len(label.encode("utf-16-le")) // 2
+        entities.append({"type": "text_link", "offset": offset, "length": length, "url": url})
+        offset += length
+        if len(url) <= 256:
+            rows.append([{"text": f"📋 Copy link {number}", "copy_text": {"text": url}}])
+        position = match.end()
+    output.append(text[position:])
+    return "".join(output), entities, {"inline_keyboard": rows} if rows else None
 
 
 def split_message(text: str, limit: int = 4000) -> list[str]:

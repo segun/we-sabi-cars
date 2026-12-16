@@ -29,8 +29,7 @@
       <button type="button" data-command="/locations"><strong>/locations</strong><span>Manage saved search locations</span></button>
       <button type="button" data-command="/sites"><strong>/sites</strong><span>Manage saved search websites</span></button>
       <button type="button" data-command="/plans"><strong>/plans</strong><span>See plans and allowances</span></button>
-      <button type="button" data-command="/pay"><strong>/pay</strong><span>Get payment details</span></button>
-      <button type="button" data-command="/paid "><strong>/paid</strong><span>Report a transfer</span></button>
+      <button type="button" data-command="/pay"><strong>/pay</strong><span>Choose a plan or VIN check</span></button>
       <button type="button" data-command="/vin "><strong>/vin</strong><span>Check a vehicle's history</span></button>
       <button type="button" data-command="/schedule"><strong>/schedule</strong><span>Set up a daily search</span></button>
       <button type="button" data-command="/schedules"><strong>/schedules</strong><span>See scheduled searches</span></button>
@@ -41,18 +40,29 @@
     </div>
     <button class="quiet-button command-signout" id="sign-out" type="button" hidden>Sign out</button>
   </dialog>
+  <dialog class="commands-dialog purchase-dialog" id="purchase" aria-labelledby="purchase-title">
+    <div class="commands-heading">
+      <div><span class="eyebrow" id="purchase-kicker">YOUR ACCOUNT</span><h2 id="purchase-title">Plans &amp; VIN checks</h2></div>
+      <button class="quiet-button" id="purchase-close" type="button">Close</button>
+    </div>
+    <div id="purchase-content"></div>
+    <p id="purchase-status" role="status"></p>
+    <div id="purchase-actions"></div>
+  </dialog>
   <div class="registration-backdrop" id="registration" hidden><section class="registration-card" role="dialog" aria-modal="true" aria-labelledby="registration-title">
-    <span class="registration-icon">✳</span><span class="eyebrow">FIRST, THE INTRODUCTIONS</span>
-    <h2 id="registration-title">Let's make this <em>personal.</em></h2>
+    <span class="registration-icon">✳</span><span class="eyebrow">WELCOME TO WESABICARS</span>
+    <h2 id="registration-title">Sign in.</h2>
     <p id="registration-copy">Enter your email to sign in or create an account. We'll send you a code.</p>
     <form id="registration-form">
-      <div id="email-details"><div id="name-field"><label for="name">Your name <span>optional</span></label><input id="name" name="name" autocomplete="name" maxlength="200" placeholder="What should we call you?"></div>
-      <label for="email">Email address <span>required</span></label><input id="email" name="email" type="email" autocomplete="email" maxlength="254" required placeholder="you@example.com"></div>
-      <div id="code-field" hidden><label for="email-code">Six-digit code</label><input id="email-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="000000" disabled></div>
+      <div id="email-details"><label for="email">Email address <span>required</span></label><input id="email" name="email" type="email" autocomplete="email" maxlength="254" required placeholder="you@example.com"></div>
+      <div id="code-field" hidden><label for="email-code">Six-digit code</label><input id="email-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" aria-describedby="code-warning" pattern="[0-9]{6}" maxlength="6" placeholder="000000" disabled>
+        <p id="code-warning">Five consecutive incorrect codes will permanently lock your account.</p></div>
+      <div id="name-field" hidden><label for="name">Full name</label><input id="name" name="name" autocomplete="name" maxlength="200" placeholder="Your full name" disabled></div>
       <p id="registration-error" class="chat-error" role="alert" hidden></p><button class="button button-dark registration-submit" id="registration-submit" type="submit">Send my code</button>
     </form>
     <p class="registration-note" id="registration-note">Already use WeSabiCars on Telegram? Enter the same email to share your plan.</p>
     <p class="registration-note" id="code-actions" hidden><button class="inline-button" id="resend-code" type="button">Resend code</button> · <button class="inline-button" id="change-email" type="button">Change email</button></p>
+    <p class="registration-note" id="name-actions" hidden><button class="inline-button" id="name-sign-out" type="button">Sign out</button></p>
     <p class="registration-note">Need a hand? <a class="inline-button" href="/contact?from=chat">Contact us</a>.</p>
   </section></div>
 </body>

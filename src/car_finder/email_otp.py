@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+from http import HTTPStatus
 import os
 import re
 import secrets
@@ -12,7 +13,8 @@ import secrets
 import httpx2
 
 from car_finder.accounts import is_greeting, valid_email
-from car_finder.database import Database
+from car_finder.database import Database, Query
+from car_finder.login_attempts import LoginAttempts, remaining_warning
 
 
 class EmailUnavailable(ValueError):
@@ -70,6 +72,7 @@ def cloudflare_sender(email: str, code: str) -> None:
 class EmailOTP:
     def __init__(self, database: Database, secret: str, *, sender=cloudflare_sender):
         self.db, self.secret, self.sender = database, secret, sender
+        self.login_attempts = LoginAttempts(database, "email")
         with database.transaction(write=True) as q:
             index = ", INDEX otp_email_time (email_key, created_at)" if database.mysql else ""
             q.execute(f"""CREATE TABLE IF NOT EXISTS email_otp_challenges (
@@ -90,7 +93,26 @@ class EmailOTP:
     def _hash(self, challenge_id: str, code: str) -> str:
         return hmac.new(self.secret.encode(), f"{challenge_id}:{code}".encode(), hashlib.sha256).hexdigest()
 
+    def _check_attempts(self, q: Query, email_key: str, user_id: int | None) -> tuple[str, dict[str, int]]:
+        identifier = email_key
+        if user_id is not None:
+            owner = q.execute("""SELECT v.email_key FROM customers c
+                LEFT JOIN verified_customer_emails v ON v.user_id=c.user_id WHERE c.user_id=?""" + self.db.for_update,
+                              (user_id,)).fetchone()
+            if not owner:
+                raise ValueError("Invalid verification request.")
+            # A signed-in customer can enter a different contact address. Count
+            # failures against their own identity even before their first verification.
+            identifier = owner["email_key"] or f"user:{user_id}"
+        counts = {key: self.login_attempts.check(q, key) for key in sorted({identifier, email_key})}
+        return identifier, counts
+
     def issue(self, purpose: str, email: str, *, user_id: int | None = None, name: str = "") -> str:
+        challenge, _ = self.issue_with_warning(purpose, email, user_id=user_id, name=name)
+        return challenge
+
+    def issue_with_warning(self, purpose: str, email: str, *, user_id: int | None = None,
+                           name: str = "") -> tuple[str, str | None]:
         if len(self.secret) < 32:
             raise EmailUnavailable("Email verification is not configured. Please contact the administrator.")
         email, name = email.strip(), name.strip()
@@ -104,8 +126,7 @@ class EmailOTP:
         now = datetime.now(timezone.utc)
         email_key = email.casefold()
         with self.db.transaction(write=True) as q:
-            if user_id is not None:
-                q.execute("SELECT user_id FROM customers WHERE user_id=?" + self.db.for_update, (user_id,)).fetchone()
+            identifier, counts = self._check_attempts(q, email_key, user_id if purpose != "website" else None)
             q.execute(self.db.ignore_insert + " INTO email_otp_guard(email_key) VALUES (?)", (email_key,))
             q.execute("SELECT email_key FROM email_otp_guard WHERE email_key=?" + self.db.for_update, (email_key,)).fetchone()
             recent = q.execute("SELECT challenge_id FROM email_otp_challenges WHERE email_key=? AND created_at>=? "
@@ -131,7 +152,8 @@ class EmailOTP:
             if isinstance(exc, EmailUnavailable):
                 raise
             raise EmailUnavailable("We could not send the verification email. Please try again later.") from None
-        return challenge_id
+        failures = counts[identifier]
+        return challenge_id, remaining_warning(failures) if failures else None
 
     def latest_for_user(self, purpose: str, user_id: int) -> dict | None:
         with self.db.transaction() as q:
@@ -142,23 +164,33 @@ class EmailOTP:
     def verify(self, challenge_id: str, code: str, *, purpose: str, user_id: int | None = None) -> dict:
         if len(self.secret) < 32:
             raise EmailUnavailable("Email verification is not configured. Please contact the administrator.")
+        invalid = "Invalid or expired code. Please request a new one."
         if not isinstance(challenge_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{22}", challenge_id):
-            raise ValueError("Invalid or expired code. Please request a new one.")
+            raise ValueError(invalid)
         result, error = None, None
-        now = datetime.now(timezone.utc)
         with self.db.transaction(write=True) as q:
+            # Acquire the identity lock before the challenge lock, as issue() does.
+            challenge = q.execute("SELECT email_key, purpose, user_id FROM email_otp_challenges WHERE challenge_id=?",
+                                  (challenge_id,)).fetchone()
+            if (not challenge or challenge["purpose"] != purpose
+                    or (purpose != "website" and challenge["user_id"] != user_id)):
+                raise ValueError(invalid)
+            email_key = challenge["email_key"]
+            identifier, counts = self._check_attempts(q, email_key, challenge["user_id"] if purpose != "website" else None)
             row = q.execute("SELECT * FROM email_otp_challenges WHERE challenge_id=?" + self.db.for_update,
                             (challenge_id,)).fetchone()
-            if (not row or row["purpose"] != purpose or (purpose != "website" and row["user_id"] != user_id) or
-                row["consumed_at"] or datetime.fromisoformat(row["expires_at"]) <= now or row["attempts"] >= 5):
-                error = "Invalid or expired code. Please request a new one."
-            elif not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code) or not hmac.compare_digest(
+            now = datetime.now(timezone.utc)
+            if not row or row["consumed_at"] or datetime.fromisoformat(row["expires_at"]) <= now or row["attempts"] >= 5:
+                raise ValueError(invalid)
+            if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code) or not hmac.compare_digest(
                     row["code_hash"], self._hash(challenge_id, code)):
                 q.execute("UPDATE email_otp_challenges SET attempts=attempts+1 WHERE challenge_id=?", (challenge_id,))
-                error = "Incorrect code. Check the email and try again."
+                error = self.login_attempts.failure(q, identifier, counts[identifier], "Incorrect code.", HTTPStatus.BAD_REQUEST)
             else:
                 q.execute("UPDATE email_otp_challenges SET consumed_at=? WHERE challenge_id=?", (now.isoformat(), challenge_id))
+                for key, failures in counts.items():
+                    self.login_attempts.reset(q, key, failures)
                 result = dict(row)
         if error:
-            raise ValueError(error)
+            raise error
         return result

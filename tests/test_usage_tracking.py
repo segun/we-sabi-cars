@@ -24,8 +24,8 @@ def update(number, user_id, text, scheduled=None):
 class MeasuredFinder:
     model = "example-model"
 
-    async def run(self, chat_id, user_id, text, *, photos=False, session_key=None):
-        return AgentReply("I can help with that car.", "message", 0, [],
+    async def run(self, chat_id, user_id, text, *, session_key=None):
+        return AgentReply("I can help with that car.", "message", 0,
                           RunUsage(100, 10, 0, 20, 1, Decimal("0.01")))
 
     async def reset(self, chat_id, user_id):
@@ -150,7 +150,7 @@ class UsageTrackingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_search_tokens_are_attributed_to_its_search(self):
         class FailingFinder(MeasuredFinder):
-            async def run(self, chat_id, user_id, text, *, photos=False, session_key=None):
+            async def run(self, chat_id, user_id, text, *, session_key=None):
                 raise AgentExecutionError(RunUsage(25, 0, 0, 5))
 
         service = ConversationService(FailingFinder(), accounts=self.accounts, analytics=self.analytics)

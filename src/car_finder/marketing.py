@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 from car_finder.account_links import initialize_links, linked_counterpart
 from car_finder.database import Database
+from car_finder.subscription_upgrades import initialize_subscriptions
 
 WINDOW = timedelta(days=7)
 TOKEN = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
@@ -66,6 +67,7 @@ class Marketing:
         self.db = database
         self.timezone = ZoneInfo(timezone_name)
         initialize_links(database)
+        initialize_subscriptions(database)
         with database.transaction(write=True) as q:
             indexes = (", INDEX marketing_visit_user_time (user_id, landed_at), "
                        "INDEX marketing_visit_time (landed_at)") if database.mysql else ""
@@ -210,8 +212,13 @@ class Marketing:
         # surrounding payment transaction. Earlier paid changes include ones
         # made before ad tracking was installed.
         changes = q.execute("""SELECT COUNT(*) AS total FROM subscription_changes
-            WHERE user_id IN (?, ?) AND (source LIKE 'verified %' OR source='telegram_stars')""",
-            (user_id, other)).fetchone()["total"]
+            WHERE user_id IN (?, ?) AND (source LIKE ? OR source='telegram_stars')""",
+            (user_id, other, "verified %")).fetchone()["total"]
+        changes += q.execute("""SELECT COUNT(*) AS total FROM subscription_segments
+            WHERE user_id IN (?, ?) AND (source LIKE ? OR source LIKE ?) AND source NOT LIKE ?""",
+            (user_id, other, "verified %", "stars:%", "%:future")).fetchone()["total"]
+        changes += q.execute("SELECT COUNT(*) AS total FROM vin_credits WHERE user_id IN (?, ?)",
+                             (user_id, other)).fetchone()["total"]
         return self._record(q, user_id, "renewal" if changes > 1 else "purchase", reference,
                             channel=channel, currency=currency, amount=amount)
 

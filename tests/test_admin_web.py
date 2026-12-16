@@ -1,3 +1,4 @@
+from payment_fixtures import Provider, seed_legacy
 from email.message import Message
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -32,14 +33,14 @@ class AdminHTTPTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def request(self, method, path, data=None, *, cookie=None, csrf=None):
+    def request(self, method, path, data=None, *, cookie=None, csrf=None, address="127.0.0.1"):
         handler = AdminHandler.__new__(AdminHandler)
         handler.server = SimpleNamespace(application=self.app)
         handler.command = method
         handler.path = path
         handler.request_version = "HTTP/1.1"
         handler.requestline = f"{method} {path} HTTP/1.1"
-        handler.client_address = ("127.0.0.1", 12345)
+        handler.client_address = (address, 12345)
         handler.headers = Message()
         handler.headers["Cookie"] = self.cookie if cookie is None else cookie
         handler.headers["X-CSRF-Token"] = self.csrf if csrf is None else csrf
@@ -76,6 +77,52 @@ class AdminHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/data")[0], 200)
         self.assertEqual(self.request("POST", "/api/logout", {})[0], 200)
         self.assertEqual(self.request("GET", "/api/data")[0], 401)
+
+    @patch("car_finder.login_attempts.time", return_value=1000.25)
+    def test_account_cooldown_final_warning_and_persistent_lock(self, clock):
+        page = self.request("GET", "/")[2]
+        self.assertIn(b'aria-describedby="password-warning"', page)
+        self.assertIn(b'Five consecutive incorrect passwords will permanently lock your account.', page)
+        self.login()
+        wrong = {"username": "owner", "password": "wrong"}
+        correct = {"username": "owner", "password": "long-test-password"}
+        for remaining in (4, 3):
+            status, _, body = self.request("POST", "/api/login", wrong)
+            self.assertEqual(status, 401)
+            self.assertIn(f"{remaining} more failed attempts", body["error"])
+        status, headers, body = self.request("POST", "/api/login", wrong, address="192.0.2.2")
+        self.assertEqual((status, headers["Retry-After"]), (429, "300"))
+        self.assertIn("5 minutes", body["error"])
+        self.assertIn("2 more failed attempts", body["error"])
+        self.assertNotIn("Set-Cookie", headers)
+        clock.return_value += 299
+        for credentials in (wrong, correct):
+            status, headers, _ = self.request("POST", "/api/login", credentials)
+            self.assertEqual((status, headers["Retry-After"]), (429, "1"))
+        clock.return_value += 1
+        status, _, body = self.request("POST", "/api/login", wrong)
+        self.assertEqual(status, 401)
+        self.assertIn("One more failed attempt will permanently lock", body["error"])
+        status, headers, body = self.request("POST", "/api/login", wrong)
+        self.assertEqual(status, 423)
+        self.assertIn("permanently locked", body["error"])
+        self.assertNotIn("Set-Cookie", headers)
+        self.assertFalse(self.request("GET", "/api/session")[2]["authenticated"])
+        self.app = AdminApplication(self.db, "owner", "long-test-password")
+        clock.return_value += 365 * 86400
+        self.assertEqual(self.request("POST", "/api/login", correct)[0], 423)
+
+    def test_admin_success_resets_failures_and_unknown_names_do_not_count_against_owner(self):
+        for _ in range(5):
+            status, _, _ = self.request("POST", "/api/login", {"username": "unknown", "password": "wrong"})
+            self.assertEqual(status, 401)
+        wrong = {"username": "owner", "password": "wrong"}
+        self.assertEqual(self.request("POST", "/api/login", wrong)[0], 401)
+        self.assertEqual(self.request("POST", "/api/login", wrong)[0], 401)
+        self.login()
+        status, _, body = self.request("POST", "/api/login", wrong)
+        self.assertEqual(status, 401)
+        self.assertIn("4 more failed attempts", body["error"])
 
     def test_logs_require_authentication_and_level_changes_require_csrf(self):
         self.assertEqual(self.request("GET", "/api/logs")[0], 401)
@@ -125,172 +172,45 @@ class AdminHTTPTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(response["messages"][0]["status"], "sent")
 
-    def test_web_payment_configuration_and_verification(self):
+    def test_search_site_blacklist_requires_authentication_and_csrf(self):
+        self.assertEqual(self.request("GET", "/api/search-settings")[0], 401)
+        self.assertEqual(self.request("POST", "/api/search-settings", {"blocked_sites": []})[0], 401)
         self.login()
-        _, _, initial = self.request("GET", "/api/data")
-        self.assertEqual(initial["payment_settings"]["payment_method"], "bank")
-        settings = {"ngn_bank": "Bank XYZ\nAccount 123", "usd_bank": "USD Bank", "usd_tier3_monthly": "60"}
-        self.assertEqual(self.request("POST", "/api/payment-settings", settings)[0], 200)
-        payment = self.app.management.create_payment(100, "tier3_monthly", "USD", "telegram:500")
-        self.assertEqual(payment["expected_amount"], "60.00")
-        self.app.management.report_payment(100, payment["reference"], 60)
-        self.app.accounts.get_or_create(100, 7654321)
-        status, _, result = self.request("POST", "/api/payments/review", {"reference": payment["reference"], "approve": True})
+        self.assertEqual(self.request("GET", "/api/search-settings")[2]["blocked_sites"], [])
+        self.assertEqual(self.request("POST", "/api/search-settings", {"blocked_sites": ["example.com"]}, csrf="bad")[0], 403)
+        status, _, result = self.request("POST", "/api/search-settings", {
+            "blocked_sites": ["https://WWW.Example.com/listing", "example.com", "shop.example.org"]})
         self.assertEqual(status, 200)
-        self.assertTrue(result["notification_sent"])
-        account = self.app.accounts.get(100)
-        self.assertEqual(account.plan.code, "tier3_monthly")
-        self.assertEqual(len(self.sent), 1)
-        chat, message = self.sent[0]
-        self.assertEqual(chat, 7654321)
-        self.assertIn("payment for Tier 3 monthly has been verified", message)
-        self.assertIn(payment["reference"], message)
-        self.assertIn(account.plan_expires_at.astimezone(self.app.accounts.timezone).strftime("%d %b %Y at %H:%M %Z"), message)
-        self.assertIn("/profile", message)
-        recorded = self.app.management.messages(100)
-        self.assertEqual(len(recorded), 1)
-        self.assertEqual((recorded[0]["body"], recorded[0]["status"]), (message, "sent"))
-        self.assertEqual(self.request("POST", "/api/payments/review", {"reference": payment["reference"], "approve": True})[0], 400)
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(result["blocked_sites"], ["example.com", "shop.example.org"])
+        self.assertEqual(self.request("GET", "/api/search-settings")[2]["blocked_sites"], result["blocked_sites"])
+        for invalid in (["example.com", "localhost"], "example.com", ["a.example"] * 101):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.request("POST", "/api/search-settings", {"blocked_sites": invalid})[0], 400)
+                self.assertEqual(self.app.search_blacklist.sites(), result["blocked_sites"])
+        self.assertEqual(self.request("POST", "/api/search-settings", {"blocked_sites": []})[2]["blocked_sites"], [])
 
-    def test_early_payment_notification_shows_when_new_allowance_starts(self):
-        expiry = datetime.now(timezone.utc) + timedelta(days=5)
-        self.app.accounts.set_plan(100, "tier1_weekly", expiry)
-        self.assertTrue(self.app.accounts.reserve_vin(100, "old-allowance"))
-        self.app.management.save_payment_configuration({"ngn_bank": "Example Bank"})
-        payment = self.app.management.create_payment(100, "tier1_weekly", "NGN", "early-notice")
-        self.app.management.report_payment(100, payment["reference"], "25000")
-        self.assertTrue(self.app.review_payment(payment["reference"], approve=True))
-        message = self.sent[-1][1]
-        expected = expiry.astimezone(self.app.accounts.timezone).strftime("%d %b %Y at %H:%M %Z")
-        self.assertIn(f"renewed VIN allowance starts {expected}", message)
-        self.assertEqual(self.app.accounts.vin_allowance_status(100), (1, expiry))
-
-    def test_payment_rejection_notifies_customer_without_changing_existing_plan(self):
+    def test_payment_history_is_read_only_and_has_no_checkout_secrets(self):
         self.login()
-        self.app.grant(100, "tier1_weekly")
-        original_expiry = self.app.accounts.get(100).plan_expires_at
-        self.app.management.save_payment_configuration({"ngn_bank": "Bank XYZ"})
-        payment = self.app.management.create_payment(100, "tier3_monthly", "NGN", "reject-payment")
-        self.app.management.report_payment(100, payment["reference"], 750000)
-
-        status, _, result = self.request("POST", "/api/payments/review", {"reference": payment["reference"], "approve": False})
-        self.assertEqual(status, 200)
-        self.assertTrue(result["notification_sent"])
-        self.assertEqual(self.app.accounts.get(100).plan.code, "tier1_weekly")
-        self.assertEqual(self.app.accounts.get(100).plan_expires_at, original_expiry)
-        self.assertEqual(len(self.sent), 1)
-        chat, message = self.sent[0]
-        self.assertEqual(chat, 100)
-        self.assertIn("payment report for Tier 3 monthly was rejected", message)
-        self.assertIn(payment["reference"], message)
-        self.assertIn("No new plan was activated", message)
-        self.assertIn("/paysupport", message)
-        self.assertEqual(self.app.management.messages(100)[0]["status"], "sent")
-        self.assertEqual(self.request("POST", "/api/payments/review", {"reference": payment["reference"], "approve": False})[0], 400)
-        self.assertEqual(len(self.sent), 1)
-
-    def test_payment_review_uses_the_telegram_client(self):
-        from car_finder.admin_web import send_telegram
-
-        self.login()
-        self.app.sender = send_telegram
-        self.app.token = "test-token"
-        self.app.management.save_payment_configuration({"ngn_bank": "Bank XYZ"})
-        payment = self.app.management.create_payment(100, "tier1_weekly", "NGN", "telegram-delivery")
-        self.app.management.report_payment(100, payment["reference"], 25000)
-        with patch("car_finder.admin_web.TelegramClient") as client_class:
-            client = client_class.return_value
-            client.send_message = AsyncMock()
-            client.close = AsyncMock()
-            status, _, result = self.request("POST", "/api/payments/review",
-                                             {"reference": payment["reference"], "approve": True})
-        self.assertEqual(status, 200)
-        self.assertTrue(result["notification_sent"])
-        client_class.assert_called_once_with("test-token")
-        saved_message = self.app.management.messages(100)[0]["body"]
-        client.send_message.assert_awaited_once_with(100, "Message from Car Finder admin:\n\n" + saved_message)
-        client.close.assert_awaited_once()
-
-    def test_payment_review_delivery_failure_is_reported_without_undoing_decision(self):
-        self.login()
-        self.app.management.save_payment_configuration({"ngn_bank": "Bank XYZ"})
-
-        def failed(*_):
-            raise TelegramError("sendMessage", 403)
-
-        self.app.sender = failed
-        for approve in (True, False):
-            with self.subTest(approve=approve):
-                payment = self.app.management.create_payment(100, "tier2_monthly", "NGN", f"failed-{approve}")
-                self.app.management.report_payment(100, payment["reference"], 250000)
-                with self.assertLogs("car_finder.admin_web", level="WARNING"):
-                    status, _, result = self.request("POST", "/api/payments/review",
-                                                     {"reference": payment["reference"], "approve": approve})
-                self.assertEqual(status, 200)
-                self.assertFalse(result["notification_sent"])
-                self.assertEqual(self.app.accounts.get(100).plan.code, "tier2_monthly")
-                saved = next(row for row in self.app.management.payments() if row["reference"] == payment["reference"])
-                self.assertEqual(saved["status"], "verified" if approve else "rejected")
-                message = next(row for row in self.app.management.messages(100) if payment["reference"] in row["body"])
-                self.assertEqual((message["status"], message["error_code"]), ("failed", "403"))
-
-    def test_invalid_payment_review_does_not_send_notification(self):
-        self.login()
-        self.app.management.save_payment_configuration({"ngn_bank": "Bank XYZ"})
-        payment = self.app.management.create_payment(100, "tier2_monthly", "NGN", "underpayment")
-        self.app.management.report_payment(100, payment["reference"], 10)
-        status, _, _ = self.request("POST", "/api/payments/review", {"reference": payment["reference"], "approve": True})
-        self.assertEqual(status, 400)
-        self.assertEqual(self.sent, [])
-        self.assertEqual(self.app.management.messages(100), [])
-        self.assertEqual(self.app.management.payments()[0]["status"], "reported")
-
-    def test_web_switch_preserves_bank_configuration(self):
-        self.login()
-        self.assertEqual(self.request("POST", "/api/payment-settings", {
-            "ngn_bank": "Bank XYZ\nAccount 00123", "usd_tier3_monthly": "60"})[0], 200)
-        self.assertEqual(self.request("POST", "/api/payment-settings", {"payment_method": "stars"})[0], 200)
-        _, _, result = self.request("GET", "/api/data")
-        self.assertEqual(result["payment_settings"]["payment_method"], "stars")
-        self.assertEqual(result["payment_settings"]["ngn_bank"], "Bank XYZ\nAccount 00123")
-        self.assertEqual(result["payment_settings"]["usd_tier3_monthly"], "60.00")
-        self.assertEqual(self.request("POST", "/api/payment-settings", {"payment_method": "other"})[0], 400)
-        self.assertEqual(self.request("POST", "/api/payment-settings", {"payment_method": "bank"})[0], 200)
-        self.assertEqual(self.app.management.payment_configuration()["ngn_bank"], "Bank XYZ\nAccount 00123")
-
-    def test_payment_settings_remain_available_when_usage_fails(self):
-        self.assertEqual(self.request("GET", "/api/payment-settings")[0], 401)
-        self.login()
-        with patch.object(self.app.analytics.tracking, "breakdown", side_effect=RuntimeError("sensitive details")):
-            with self.assertLogs("car_finder.admin_web", level="ERROR") as logs:
-                status, _, error = self.request("GET", "/api/data")
-            self.assertEqual(status, 500)
-            self.assertNotIn("sensitive details", str(error))
-            self.assertNotIn("sensitive details", str(logs.output))
-
-            status, _, settings = self.request("GET", "/api/payment-settings")
-            self.assertEqual(status, 200)
-            self.assertEqual(list(settings["ngn_prices"].values()), [25000, 75000, 250000, 750000])
-            self.assertEqual(list(settings["star_prices"].values()), [1000, 3000, 10000, 30000])
-            self.assertEqual([settings["payment_settings"][f"usd_{code}"] for code in
-                              ("tier1_weekly", "tier1_monthly", "tier2_monthly", "tier3_monthly")],
-                             ["20.00", "60.00", "200.00", "600.00"])
-
-            self.assertEqual(self.request("POST", "/api/payment-settings", {
-                "payment_method": "stars", "ngn_bank": "Bank\nAccount 00123", "usd_tier3_monthly": "425"})[0], 200)
-            _, _, updated = self.request("GET", "/api/payment-settings")
-            self.assertEqual(updated["payment_settings"]["payment_method"], "stars")
-            self.assertEqual(updated["payment_settings"]["ngn_bank"], "Bank\nAccount 00123")
-            self.assertEqual(updated["payment_settings"]["usd_tier3_monthly"], "425.00")
+        provider = Provider(self.app.accounts)
+        order = provider.pay(100, "tier1_weekly")
+        _, _, data = self.request("GET", "/api/data")
+        self.assertNotIn("payment_settings", data)
+        payment, = data["payments"]
+        self.assertEqual(payment["status"], "paid")
+        self.assertEqual(payment["reference"], order["reference"])
+        self.assertEqual(payment["fee_usd"], "0.65")
+        self.assertFalse({"checkout_url","idempotency_key","bank_details"}.intersection(payment))
+        for path in ("/api/payment-settings", "/api/payments/review", "/api/payments/stars-reviewed"):
+            self.assertEqual(self.request("POST", path, {"reference":order["reference"], "approve":True})[0], 404)
+        self.assertEqual(self.request("GET", "/api/payment-settings")[0], 404)
 
     def test_static_page_and_content_security_policy(self):
         status, headers, body = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b"Car Finder", body)
-        self.assertIn(b'name="payment_method"', body)
-        self.assertIn(b'Bank transfer', body)
-        self.assertIn(b'Telegram Stars', body)
+        self.assertIn(b"Bachs", body)
+        self.assertNotIn(b'Bank transfer', body)
+        self.assertNotIn(b'Telegram Stars', body)
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
         self.assertIn("no-store", headers["Cache-Control"])
         self.assertEqual(self.request("GET", "/app.js")[0], 200)
@@ -315,6 +235,57 @@ class AdminHTTPTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(dashboard["users"][0]["input_tokens"], 120)
         self.assertEqual(len(dashboard["search_usage"]), 2)
+
+    def test_website_only_customer_usage_and_management(self):
+        _, user_id = self.app.website_store.sign_in_verified("website@example.com", "Website Customer")
+        self.assertLess(user_id, 0)
+        manual = self.app.analytics.tracking.active(user_id, "manual", "Find a Toyota in Lagos")
+        scheduled = self.app.analytics.tracking.scheduled_run(user_id, "schedule-1", "2026-11-24", "Find a Honda")
+        self.app.analytics.record(user_id, "website:1", "example", "results", RunUsage(100, 0, 0, 10),
+                                  search_id=manual)
+        self.app.analytics.record(user_id, "website:2", "example", "results", RunUsage(200, 0, 0, 20),
+                                  search_id=scheduled)
+        self.app.analytics.record(100, "telegram:1", "example", "results", RunUsage(900, 0, 0, 90))
+
+        self.login()
+        status, _, dashboard = self.request("GET", "/api/data")
+        self.assertEqual(status, 200)
+        customer = next(row for row in dashboard["users"] if row["user_id"] == user_id)
+        self.assertEqual(customer["channel"], "website")
+        self.assertEqual(customer["input_tokens"], 300)
+        status, _, usage = self.request("GET", f"/api/usage?user_id={user_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual({row["kind"]: row["input_tokens"] for row in usage["search_usage"]},
+                         {"manual": 100, "scheduled": 200})
+        self.assertTrue(all(row["user_id"] == user_id for row in usage["search_usage"]))
+
+        self.assertEqual(self.request("POST", "/api/messages/read", {"user_id": user_id})[0], 200)
+        self.assertEqual(self.request("POST", "/api/customer/name", {"user_id": user_id, "name": "New Name"})[0], 200)
+        self.assertEqual(self.app.accounts.get(user_id).full_name, "New Name")
+        self.assertEqual(self.request("POST", "/api/grant", {"user_id": user_id, "plan": "tier3_monthly"})[0], 200)
+        self.assertEqual(self.app.accounts.get(user_id).plan.code, "tier3_monthly")
+        self.assertEqual(self.request("POST", "/api/block", {"user_id": user_id, "blocked": True})[0], 200)
+        self.assertTrue(self.app.accounts.is_blocked(user_id))
+        self.assertEqual(self.request("POST", "/api/block", {"user_id": user_id, "blocked": False})[0], 200)
+        self.assertFalse(self.app.accounts.is_blocked(user_id))
+        self.assertEqual(self.request("POST", "/api/messages/send", {"user_id": user_id, "message": "Hello from admin"})[0], 200)
+        messages, _ = self.app.website_store.messages(user_id)
+        self.assertTrue(any(message["text"] == "Hello from admin" and message["role"] == "admin" for message in messages))
+        self.assertEqual(self.sent, [])
+
+    def test_customer_usage_rejects_invalid_or_out_of_range_ids(self):
+        self.login()
+        for query in ("", "user_id=", "user_id=-", "user_id=--1", "user_id=1.0",
+                      "user_id=1%20OR%201=1", "user_id=%C2%B2", "user_id=100&user_id=-1",
+                      "user_id=100&user_id=", "user_id=9223372036854775808",
+                      "user_id=-9223372036854775809", "user_id=" + "9" * 100):
+            with self.subTest(query=query):
+                status, _, body = self.request("GET", "/api/usage?" + query)
+                self.assertEqual(status, 400)
+                self.assertEqual(body["error"], "Choose a valid user")
+        for user_id in (100, -1_000_000_000_034, -(2**63), 2**63 - 1):
+            with self.subTest(user_id=user_id):
+                self.assertEqual(self.request("GET", f"/api/usage?user_id={user_id}")[0], 200)
 
     def test_dashboard_reports_usage_by_agent_and_model(self):
         usage = combine_agent_usage((

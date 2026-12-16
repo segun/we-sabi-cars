@@ -7,23 +7,26 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import logging
 import re
+import time
 from weakref import WeakValueDictionary
 from typing import Any
 
 from car_finder.accounts import Accounts, is_greeting, valid_email
-from car_finder.agent import (AgentExecutionError, AgentReply, CarFinderAgent, incomplete_search_message,
-                              no_new_scheduled_results_message)
+from car_finder.agent import (AgentAuthenticationError, AgentExecutionError, AgentReply, CarFinderAgent, incomplete_search_message,
+                              no_new_results_message, no_new_scheduled_results_message)
 from car_finder.app_logging import TRACE, error_details, reset_log_context, set_log_context
 from car_finder.analytics import Analytics, RunUsage
-from car_finder.delivery import Delivery
+from car_finder.delivery import Delivery, retain_listings
 from car_finder.goodcar import GoodCarClient
-from car_finder.listing_history import ListingHistory, listing_fingerprints
+from car_finder.listing_history import ListingHistory, listing_fingerprints, listing_url_key
+from car_finder.login_attempts import LoginDenied
 from car_finder.management import Management
 from car_finder.plans import PLANS
+from car_finder.report_proxy import rewrite_report_links
 from car_finder.schedules import Schedules
-from car_finder.storage import Inbox
-from car_finder.stars import PURCHASE_TERMS, StarsPayments
-from car_finder.telegram import TelegramClient, TelegramError, split_message
+from car_finder.search_blacklist import SearchBlacklist, blocked_host, contains_blocked_url
+from car_finder.storage import Inbox, elapsed_since_enqueue_ms
+from car_finder.telegram import TelegramClient, TelegramError, listing_message, split_message
 from car_finder.vin import VinAuditClient, VinCheckError, normalize_vin
 from car_finder.topics import (OUT_OF_SCOPE, ambiguous_schedule_time, explicit_schedule_time, is_car_related,
                                is_schedule_followup, is_schedule_request, may_be_car_related, unsupported_schedule)
@@ -48,33 +51,24 @@ HELP = (
     "/sites default all · /sites default off · /sites remove 1,2\n\n"
     "/profile — view your account\n"
     "/editprofile — update your name or email\n"
-    "/plans — view plans and prices\n\n"
-    "/vin VIN — check a vehicle's history (plan allowance applies)\n"
+    "/plans or /pay — open your account on the website\n"
+    "/vin VIN — check a vehicle's history\n"
     "Example: /vin 1VXBR12EXCP901214\n\n"
-    "/pay — open payment options on the website\n"
-    "/stars — pay with Telegram Stars when available\n"
-    "/paid REFERENCE AMOUNT — report a bank transfer\n\n"
-    "/terms — read the purchase terms\n\n"
-    "/paysupport — get help with a payment\n\n"
     "/admin — message the administrator\n"
-    "Example: /admin I need help with my payment\n\n"
+    "Example: /admin I need help with my account\n\n"
     "/schedule — set a daily search (Tier 2/3)\n"
     "Example: /schedule 07:00 | Find a 2021 GLE 450 in Lagos under ₦90m\n"
     "Or say: Send me this search every day at 7am.\n\n"
     "/schedules — list your scheduled searches\n"
+    "/resume_schedule — continue a saved schedule after upgrading\n"
     "/unschedule ID — remove a search using its ID from /schedules\n"
     "Example: /unschedule abc123def456\n"
     "/cancel — cancel a schedule setup in progress\n"
     "/help — show this message"
 )
 FAILURE = "Sorry, I couldn't complete that search just now. Please try again."
-BANK_TERMS = (
-    "Purchase terms\n\nPaid plans are prepaid by bank transfer and start after the administrator verifies payment. "
-    "Tier 1 weekly lasts 7 days; monthly plans last one calendar month. Plans do not renew automatically.\n\n"
-    "Buying the same active plan extends it. Changing plans starts the new plan immediately and replaces "
-    "the remaining time on your old plan. Listings and vehicle history depend on available sources; "
-    "check details with the seller and obtain an independent inspection. For payment issues, contact us with /paysupport."
-)
+SEARCH_UNAVAILABLE = "Car searches are temporarily unavailable. Please contact /admin if this continues."
+SCHEDULE_FAILURE = "I couldn't save your schedule. No new search was scheduled. Please contact /admin if this continues."
 
 
 def _address(name: str | None, message: str) -> str:
@@ -116,8 +110,8 @@ class ConversationService:
         self.website_store = website_store
         from car_finder.config import website_public_origin
         self.website_public_url = website_public_origin(website_public_url)
-        self.stars = StarsPayments(accounts.db) if accounts else None
         self.listing_history = ListingHistory(accounts.db) if accounts else None
+        self.search_blacklist = SearchBlacklist(accounts.db) if accounts else None
         self._delivery_locks = WeakValueDictionary()
 
     def delivery_lock(self, user_id: int) -> asyncio.Lock:
@@ -128,60 +122,76 @@ class ConversationService:
             self._delivery_locks[owner] = lock
         return lock
 
-    def check_scheduled_delivery(self, user_id: int, delivery: Delivery) -> Delivery:
-        """Recheck a prepared scheduled reply against anything delivered since the search."""
-        if not delivery.scheduled or not delivery.reservation_id:
+    def check_listing_delivery(self, user_id: int, delivery: Delivery) -> Delivery:
+        """Recheck a prepared listing reply against deliveries since its search."""
+        if not delivery.reservation_id or not delivery.listings:
             return delivery
-        seen = self.listing_history.snapshot(user_id)[0] if self.listing_history else set()
+        seen = self.listing_history.snapshot(user_id, scheduled=delivery.scheduled)[0] if self.listing_history else set()
         keys: set[str] = set()
-        valid = 1 <= len(delivery.listings) <= PLANS["free"].listings_per_result
-        for listing in delivery.listings:
+        valid_size = 1 <= len(delivery.listings) <= PLANS["free"].listings_per_result
+        fresh = []
+        for index, listing in enumerate(delivery.listings):
             identity = listing_fingerprints(listing.get("url"), listing.get("vin"))
-            if not identity or identity & (seen | keys) or listing.get("url", "") not in delivery.text:
-                valid = False
+            if identity and not identity & (seen | keys) and listing.get("url", "") in delivery.text:
+                fresh.append(index)
             keys.update(identity)
-        if valid:
+        if valid_size and len(fresh) == len(delivery.listings):
+            return delivery
+        if valid_size and fresh:
+            retained = retain_listings(delivery, fresh)
+            if retained is not None:
+                log.info("Previously delivered listings removed from prepared reply", extra={"details": {
+                    "original_count": len(delivery.listings), "remaining_count": len(fresh)}})
+                return retained
+        log.info("Prepared listing reply had no safely deliverable new results", extra={"details": {
+            "original_count": len(delivery.listings), "new_candidates": len(fresh)}})
+        self.finish_delivery(delivery, delivered=False)
+        account = self.accounts.get(user_id) if self.accounts else None
+        message = ("Scheduled search:\n" + no_new_scheduled_results_message()
+                   if delivery.scheduled else no_new_results_message())
+        return Delivery(_address(account.full_name if account else None, message), scheduled=delivery.scheduled)
+
+    def check_blacklisted_delivery(self, user_id: int, delivery: Delivery) -> Delivery:
+        """Do not deliver a queued result after its source has been blocked."""
+        if not self.search_blacklist or not delivery.reservation_id:
+            return delivery
+        sites = self.search_blacklist.sites()
+        if not sites:
+            return delivery
+        urls = [item.get("url") for item in delivery.listings if isinstance(item, dict)]
+        # Older queued searches did not always record structured listing URLs.
+        if not contains_blocked_url(delivery.text, sites) and not any(
+                blocked_host(key[0], sites) for url in urls if (key := listing_url_key(url))):
             return delivery
         self.finish_delivery(delivery, delivered=False)
         account = self.accounts.get(user_id) if self.accounts else None
-        return Delivery(_address(account.full_name if account else None,
-                                 "Scheduled search:\n" + no_new_scheduled_results_message()), scheduled=True)
-
-    def _payment_settings(self, channel: str = "telegram") -> dict:
-        settings = self.management.payment_configuration() if self.management else {"payment_method": "bank"}
-        # Telegram Stars are available only in Telegram; the website uses bank transfer.
-        if channel == "website":
-            settings["payment_method"] = "bank"
-        return settings
+        message = "Some search sites became unavailable before delivery. Please try again with different sites."
+        if delivery.scheduled:
+            message = "Scheduled search:\nSome search sites became unavailable. I'll search again at the next scheduled time."
+        return Delivery(_address(account.full_name if account else None, message), scheduled=delivery.scheduled)
 
     def _payment_options_message(self, user_id: int, channel: str) -> str:
-        """Offer payment in the current chat, using the same Telegram sign-in link as /pay."""
-        if not self.management:
-            return "The payment page is temporarily unavailable. Please contact /admin."
         if channel == "website":
-            return "Open your payment options: /pay"
-        if not self.website_store:
-            return "The payment page is temporarily unavailable. Please contact /admin."
-        try:
-            handoff = self.website_store.issue_payment_handoff(user_id)
-            message = (f"Open your payment options on the website:\n{self.website_public_url}/chat#pay={handoff}\n\n"
-                       "This personal link signs you in and expires in 10 minutes. It can be used once; "
-                       "send /pay for a new link. Please don't share it.")
-            if self._payment_settings(channel)["payment_method"] == "stars":
-                message += "\n\nTo pay with Telegram Stars, send /stars."
-            return message
-        except ValueError as exc:
-            return str(exc)
-        except Exception as exc:
-            log.warning("Could not create payment link (%s)", type(exc).__name__)
-            return "The payment page is temporarily unavailable. Please contact /admin."
+            return "Choose a search plan or a VIN check with /pay"
+        if self.website_store:
+            try:
+                token = self.website_store.issue_payment_handoff(user_id)
+                return (f"Continue on the website\n{self.website_public_url}/chat#pay={token}\n\n"
+                        "This personal sign-in link works once and expires in 10 minutes. "
+                        "Please don't share it. Send /pay for a new link.")
+            except ValueError as exc:
+                return str(exc)
+            except Exception as exc:
+                log.warning("Could not create website link (%s)", type(exc).__name__)
+        return "The website link is temporarily unavailable. Please contact /admin."
 
     def _schedule_upgrade_message(self, user_id: int, channel: str) -> str:
-        return ("Daily scheduled searches are available on Tier 2 and Tier 3. See /plans.\n\n"
+        return ("Your current plan doesn’t include scheduled searches.\n\n"
+                "When scheduling is available, send /resume_schedule to continue your saved search.\n\n"
                 + self._payment_options_message(user_id, channel))
 
     async def _locations_message(self, user_id: int, argument: str, request_id: str) -> str:
-        from car_finder.markets import location_countries, valid_market
+        from car_finder.markets import valid_market
 
         preferences = getattr(self.agent, "preferences", None)
         if not preferences:
@@ -220,19 +230,16 @@ class ConversationService:
             if action in {"add", "default"} and value:
                 if len(value) > 200:
                     return "Please enter a location of at most 200 characters."
-                # Do not guess the country for a default used by future searches.
                 worldwide = value.casefold() in {"worldwide", "anywhere", "global"}
-                countries = location_countries(value)
-                if not worldwide and len(countries) != 1:
-                    return "Please include an unambiguous country, for example: /locations default Lagos, Nigeria."
                 try:
                     interpreted = await self.agent.interpret_location(value)
                 except Exception as exc:
                     if self.analytics:
                         usage = exc.usage if isinstance(exc, AgentExecutionError) else RunUsage()
                         self.analytics.record(user_id, request_id, self.agent.model, "error", usage)
-                    log.error("Location preference interpretation failed (%s)", type(exc).__name__)
-                    return FAILURE
+                    if not isinstance(exc, AgentExecutionError):
+                        log.error("Location preference interpretation failed (%s)", type(exc).__name__)
+                    return SEARCH_UNAVAILABLE if isinstance(exc, AgentAuthenticationError) else FAILURE
                 if self.analytics:
                     self.analytics.record(user_id, request_id, self.agent.model, "preference_location", interpreted.usage)
                 market = interpreted.interpretation.market
@@ -242,8 +249,8 @@ class ConversationService:
                         "restricted_sites": []})
                 if (not market or not valid_market(market, [value]) or
                     (worldwide and market.scope != "worldwide") or
-                    (not worldwide and (market.scope != "market" or market.country_code not in countries))):
-                    return "I couldn't identify that location. Include a city and country, such as Lagos, Nigeria."
+                    (not worldwide and (market.scope != "market" or not market.country_code))):
+                    return "Please include an unambiguous country, for example: /locations default Lagos, Nigeria."
                 preferences.add_location(user_id, market)
                 if action == "default":
                     row = next((row for row in preferences.locations(user_id)
@@ -337,65 +344,6 @@ class ConversationService:
         return "\n".join(lines)
 
     @staticmethod
-    def _usd_prices(settings: dict) -> str:
-        if not settings.get("usd_bank"):
-            return ""
-        lines = [f"{plan.name}: ${settings.get(f'usd_{code}')}" for code, plan in PLANS.items()
-                 if code != "free" and settings.get(f"usd_{code}")]
-        return "\n\nUSD prices:\n" + "\n".join(lines) if lines else ""
-
-    def _plans_message(self, settings: dict) -> str:
-        free, weekly, monthly = PLANS["free"], PLANS["tier1_weekly"], PLANS["tier1_monthly"]
-        tier2, tier3 = PLANS["tier2_monthly"], PLANS["tier3_monthly"]
-        stars = settings.get("payment_method") == "stars"
-        prices = (f"{weekly.price_stars:,} Stars/week", f"{monthly.price_stars:,} Stars/month",
-                  f"{tier2.price_stars:,} Stars/month", f"{tier3.price_stars:,} Stars/month") if stars else (
-                  f"₦{weekly.price_ngn:,}/week", f"₦{monthly.price_ngn:,}/month",
-                  f"₦{tier2.price_ngn:,}/month", f"₦{tier3.price_ngn:,}/month")
-        details = (
-            f"Free: {free.daily_results} search result per day and no VIN checks.\n"
-            f"Tier 1 weekly: {self._plan_allowances(weekly)} — {prices[0]}.\n"
-            f"Tier 1 monthly: {self._plan_allowances(monthly)} — {prices[1]}.\n"
-            f"Tier 2 monthly: {self._plan_allowances(tier2)} — {prices[2]}.\n"
-            f"Tier 3 monthly: {self._plan_allowances(tier3)} — {prices[3]}.\n\n"
-            f"Each successful search result contains up to {free.listings_per_result} listings. "
-            "Your search allowance is used only when listings are delivered. "
-            "Same-plan renewals start after your paid subscription ends. Unused VIN checks expire at the end of each period. "
-        )
-        if stars:
-            return details + "Use /stars to buy a plan with Telegram Stars, or /pay to pay on the website. Plans do not renew automatically."
-        return (details + "Use /pay for bank-transfer details. Paid plans activate after the administrator verifies payment."
-                + self._usd_prices(settings))
-
-    @staticmethod
-    def _plan_allowances(plan) -> str:
-        searches = "Unlimited search results" if plan.daily_results is None else f"{plan.daily_results} search results per day"
-        vins = ("unlimited VIN checks" if plan.vin_checks_per_payment is None else
-                f"{plan.vin_checks_per_payment} VIN checks per payment")
-        extras = []
-        if plan.scheduled_searches:
-            extras.append("daily scheduled searches")
-        if plan.listing_photos:
-            extras.append("available listing photos")
-        return f"{searches} and {vins}" + (", plus " + " and ".join(extras) if extras else "")
-
-    def _bank_options(self, settings: dict) -> str:
-        lines = ["Choose a plan for bank transfer:"]
-        for code, plan in PLANS.items():
-            if code != "free":
-                lines.append(f"\n/pay_{code}_ngn — ₦{plan.price_ngn:,}\n{self._plan_allowances(plan)}")
-        if not settings.get("ngn_bank"):
-            lines.append("\nNGN bank details are not configured yet. Please contact /admin.")
-        usd = [(code, plan, settings.get(f"usd_{code}")) for code, plan in PLANS.items()
-               if code != "free" and settings.get(f"usd_{code}")]
-        if settings.get("usd_bank") and usd:
-            lines.append("\nUSD options:")
-            lines.extend(f"\n/pay_{code}_usd — ${price}\n{self._plan_allowances(plan)}" for code, plan, price in usd)
-        lines.append("\nSame-plan renewals start after your paid subscription ends. Unused VIN checks expire at the end of each period.")
-        lines.append("\nYou can also send /pay tier2_monthly NGN or /pay tier2_monthly USD.")
-        return "\n".join(lines)
-
-    @staticmethod
     def _schedule_confirmation(name: str | None, schedule: dict) -> str:
         return _address(name, f"Daily search scheduled for {schedule['local_time']} {schedule['timezone_name']}.\n"
                         f"Search: {schedule['criteria']}\nID: {schedule['schedule_id']}. "
@@ -417,6 +365,8 @@ class ConversationService:
                                   channel: str = "telegram") -> str:
         name, user_id = account.full_name, account.user_id
         if not account.plan.scheduled_searches:
+            if self.schedules:
+                self.schedules.save_upgrade_request(user_id, request_id, text)
             return _address(name, self._schedule_upgrade_message(user_id, channel))
         if not self.schedules:
             return _address(name, "Scheduled searches are not configured yet.")
@@ -439,8 +389,9 @@ class ConversationService:
             if self.analytics:
                 usage = exc.usage if isinstance(exc, AgentExecutionError) else RunUsage()
                 self.analytics.record(user_id, request_id, self.agent.model, "error", usage, search_id=usage_search_id)
-            log.error("Schedule interpretation failed (%s)", type(exc).__name__)
-            return _address(name, FAILURE)
+            if not isinstance(exc, AgentExecutionError):
+                log.error("Schedule interpretation failed (%s)", type(exc).__name__)
+            return _address(name, SCHEDULE_FAILURE)
         interpretation = result.interpretation
         if self.analytics:
             self.analytics.record(user_id, request_id, self.agent.model, "schedule_" + interpretation.action,
@@ -511,22 +462,9 @@ class ConversationService:
         channel = "website" if update.get("_channel") == "website" else "telegram"
         request_id = f"{channel}:{update['update_id']}"
         log.debug("Customer update received", extra={"details": {"channel": channel,
-            "scheduled": bool(update.get("_scheduled")), "has_text": bool(text),
-            "payment_event": "successful_payment" in message or "refunded_payment" in message}})
-        if "successful_payment" in message and self.stars:
-            payment = self.stars.complete(user_id, message["successful_payment"])
-            if payment["status"] == "paid":
-                renewal = ""
-                if (payment.get("starts_at") and payment.get("created_at") and
-                        datetime.fromisoformat(payment["starts_at"]) > datetime.fromisoformat(payment["created_at"])):
-                    renewal = f" Your renewed VIN allowance starts {_format_expiry(payment['starts_at'], self.accounts.timezone)}."
-                return chat_id, (f"Payment received! Your {PLANS[payment['plan_code']].name} plan is active "
-                                 f"until {_format_expiry(payment['expires_at'], self.accounts.timezone)}.{renewal} "
-                                 "Use /profile to check your plan.")
-            return chat_id, "Your payment needs a review. Please contact us using /paysupport."
-        if "refunded_payment" in message and self.stars:
-            self.stars.mark_refunded(user_id, message["refunded_payment"])
-            return chat_id, "Your payment was refunded. Contact us with /paysupport if you need help."
+            "scheduled": bool(update.get("_scheduled")), "has_text": bool(text)}})
+        if "successful_payment" in message or "refunded_payment" in message:
+            return None
         if channel == "telegram" and self.allowed_user_ids and user_id not in self.allowed_user_ids:
             return chat_id, "This bot is not available to this account."
         if not text or not text.strip():
@@ -547,10 +485,12 @@ class ConversationService:
 
             async def send_code(address: str) -> tuple[int, str]:
                 try:
-                    await asyncio.to_thread(self.otp.issue, purpose, address, user_id=user_id)
+                    _, warning = await asyncio.to_thread(self.otp.issue_with_warning, purpose, address, user_id=user_id)
+                    warning = warning or "Five consecutive incorrect codes will permanently lock your account."
                     self.accounts.begin_email_verification(user_id)
                     return chat_id, _address(account.full_name, f"We sent a six-digit verification code to {address}. "
                         "Enter the code here to continue. It expires in 10 minutes. "
+                        f"{warning} "
                         "Send /resend for a new code or /changeemail to use a different address.")
                 except ValueError as exc:
                     return chat_id, _address(account.full_name, str(exc))
@@ -571,6 +511,8 @@ class ConversationService:
                 try:
                     proof = self.otp.verify(pending["challenge_id"], text.strip(), purpose=purpose, user_id=user_id)
                     note = self.accounts.mark_verified_email(user_id, proof["email_key"], channel=channel)
+                except LoginDenied as exc:
+                    return chat_id, _address(account.full_name, str(exc))
                 except ValueError as exc:
                     return chat_id, _address(account.full_name, str(exc) + " Send /resend for a new code or /changeemail.")
                 linked = self.accounts.linked_account(user_id) is not None
@@ -598,8 +540,8 @@ class ConversationService:
                     return chat_id, "Welcome to Car Finder! What is your full name? You can send /skip."
                 return chat_id, _address(account.full_name, "What is your email address? It is required to continue.")
             if account.registration_state == "name":
-                name = None if command == "/skip" else text
-                if name is not None and (name.startswith("/") or not 2 <= len(name) <= 200 or is_greeting(name)):
+                name = account.full_name if command == "/skip" else text
+                if command != "/skip" and (name.startswith("/") or not 2 <= len(name) <= 200 or is_greeting(name)):
                     return chat_id, "Please enter your full name, or send /skip."
                 self.accounts.save_name(user_id, name)
                 return chat_id, _address(name, "What is your email address? It is required to continue.")
@@ -615,10 +557,8 @@ class ConversationService:
                 return chat_id, _address(account.full_name, str(exc))
             return chat_id, _address(account.full_name, "Registration complete!\n\n" + WELCOME)
         if command == "/paysupport" and (not self.management or not text.partition(" ")[2].strip()):
-            message = ("For payment support, send /paysupport followed by your question, "
-                       "for example: /paysupport I need help with my payment. "
-                       "We handle purchases directly; Telegram support cannot resolve bot purchases.")
-            if account:
+            message = "Send /admin followed by your question to contact support."
+            if account and not self.accounts.is_blocked(user_id):
                 message += "\n\n" + self._payment_options_message(user_id, channel)
             return chat_id, _address(account.full_name if account else None, message)
         if account and command in {"/admin", "/paysupport"} and self.management:
@@ -628,10 +568,8 @@ class ConversationService:
             try:
                 self.management.receive_message(user_id, body, request_id)
             except ValueError as exc:
-                return chat_id, _address(account.full_name, str(exc) + ". Example: /admin I need help with my payment")
+                return chat_id, _address(account.full_name, str(exc) + ". Example: /admin I need help with my account")
             message = "Your message has been sent to the administrator."
-            if command == "/paysupport":
-                message += "\n\n" + self._payment_options_message(user_id, channel)
             return chat_id, _address(account.full_name, message)
         if account and self.accounts.is_blocked(user_id):
             if update.get("_scheduled"):
@@ -649,21 +587,9 @@ class ConversationService:
         if command == "/sites" and account:
             arguments = text.split(maxsplit=1)
             return chat_id, _address(name, self._sites_message(user_id, arguments[1] if len(arguments) > 1 else ""))
-        if command == "/plans":
-            availability = "\n\nVIN history checks are being set up." if not self.vin_checker else ""
-            return chat_id, _address(name, self._plans_message(self._payment_settings(channel)) + availability)
-        if command == "/terms" and account and self.stars:
-            if self._payment_settings(channel)["payment_method"] != "stars":
-                return chat_id, _address(name, BANK_TERMS)
-            self.stars.present_terms(user_id)
-            return chat_id, _address(name, PURCHASE_TERMS)
-        if command == "/agree_terms" and account and self.stars:
-            if self._payment_settings(channel)["payment_method"] != "stars":
-                return chat_id, _address(name, "Send /pay for the available bank-transfer options.")
-            if not self.stars.accept_terms(user_id):
-                self.stars.present_terms(user_id)
-                return chat_id, _address(name, PURCHASE_TERMS)
-            return chat_id, _address(name, "Purchase terms accepted. Send /stars and choose your plan.")
+        if account and (command in {"/plans", "/pay", "/paid", "/terms", "/agree_terms", "/stars"}
+                        or command.startswith(("/pay_", "/stars_"))):
+            return chat_id, _address(name, self._payment_options_message(user_id, channel))
         if command == "/vin":
             if not account:
                 return chat_id, "Please register before requesting a VIN check."
@@ -675,16 +601,7 @@ class ConversationService:
             if not self.vin_checker:
                 return chat_id, _address(name, "VIN history checks are not configured yet. Please contact /admin.")
             if not self.accounts.reserve_vin(user_id, request_id):
-                current = self.accounts.get(user_id)
-                limit = current.plan.vin_checks_per_payment if current else account.plan.vin_checks_per_payment
-                if limit is None:
-                    return chat_id, _address(name, "Your plan changed. Please retry your VIN check.")
-                if limit == 0:
-                    message = "VIN checks are available on paid plans. See /plans for your options."
-                else:
-                    message = (f"You've used your allowance of {limit} VIN checks. "
-                               "A same-plan renewal starts after your paid subscription ends; "
-                               "switching plans takes effect immediately. Unused VIN checks do not carry over.")
+                message = "You have no VIN checks remaining."
                 return chat_id, _address(name, message + "\n\n" + self._payment_options_message(user_id, channel))
             try:
                 report = await self.vin_checker.check(vin, request_id=request_id)
@@ -694,7 +611,8 @@ class ConversationService:
             except Exception as exc:
                 self.accounts.finish_vin(request_id, delivered=False)
                 log.error("VIN history request failed (%s)", type(exc).__name__)
-                return chat_id, _address(name, "The VIN history service is temporarily unavailable. Please try again later.")
+                return chat_id, _address(name, "The VIN history service is temporarily unavailable. "
+                                         "Please contact /admin before requesting the report again.")
             if not getattr(report, "has_report", True):
                 self.accounts.finish_vin(request_id, delivered=False)
                 return chat_id, _address(name, str(report))
@@ -706,92 +624,36 @@ class ConversationService:
                 self.accounts.finish_vin(request_id, delivered=False)
                 return chat_id, "Your account could not be found. Please contact /admin."
             return chat_id, Delivery(_address(name, report), vin_reservation_id=request_id)
-        if channel == "telegram" and (command == "/pay" or command.startswith("/pay_")) and account:
-            return chat_id, _address(name, self._payment_options_message(user_id, channel))
-        website_payment = channel == "website" and (command == "/pay" or command.startswith("/pay_"))
-        stars_payment = channel == "telegram" and (command == "/stars" or command.startswith("/stars_"))
-        if (website_payment or stars_payment) and account and self.stars:
-            if not self.management:
-                return chat_id, _address(name, "Payments are not configured yet. Please contact /admin.")
-            settings = self._payment_settings(channel)
-            parts = text.split()
-            if website_payment:
-                plan_code, currency = "", ""
-                if command == "/pay" and len(parts) == 3:
-                    plan_code, currency = parts[1].lower().replace("-", "_"), parts[2].upper()
-                elif command.startswith("/pay_") and len(parts) == 1:
-                    candidate, separator, suffix = command.removeprefix("/pay_").rpartition("_")
-                    if separator and suffix in {"ngn", "usd"}:
-                        plan_code, currency = candidate, suffix.upper()
-                if not plan_code or not currency:
-                    return chat_id, _address(name, self._bank_options(settings))
-                try:
-                    payment = self.management.create_payment(user_id, plan_code, currency, request_id, channel=channel)
-                except ValueError as exc:
-                    return chat_id, _address(name, str(exc))
-                plan = PLANS[payment["plan_code"]].name
-                return chat_id, _address(name, f"{plan}: {payment['currency']} {payment['expected_amount']}\n\n"
-                    f"Transfer to:\n{payment['bank_details']}\n\n"
-                    f"Use this exact payment narration/reference: {payment['reference']}\n"
-                    f"After paying, send /paid {payment['reference']} AMOUNT (replace AMOUNT with the amount you sent).\n"
-                    "Your access starts after the administrator verifies the transfer.")
-            if settings["payment_method"] != "stars":
-                return chat_id, _address(name, "Telegram Stars are not currently available.\n\n"
-                                         + self._payment_options_message(user_id, channel))
-            plan_code = command.removeprefix("/stars_") if command.startswith("/stars_") and len(parts) == 1 else (
-                parts[1].lower().replace("-", "_") if command == "/stars" and len(parts) == 2 else "")
-            if not plan_code:
-                choices = [f"/stars_{code} — {plan.price_stars:,} Stars\n{self._plan_allowances(plan)}"
-                           for code, plan in PLANS.items() if code != "free"]
-                return chat_id, _address(name, "Choose a prepaid plan:\n\n" + "\n\n".join(choices) +
-                                        "\n\nPlans do not renew automatically. Same-plan renewals start after your paid "
-                                        "subscription ends; unused VIN checks expire at the end of each period.")
-            if not self.stars.accepted_terms(user_id):
-                self.stars.present_terms(user_id)
-                return chat_id, _address(name, PURCHASE_TERMS)
-            try:
-                payment = self.stars.create_invoice(user_id, plan_code, request_id)
-            except ValueError as exc:
-                return chat_id, _address(name, str(exc))
-            plan = PLANS[payment["plan_code"]].name
-            return chat_id, Delivery("", invoice={"title": plan,
-                "description": ("Prepaid access; no automatic renewal. Same-plan payments extend access. "
-                                "Changing plans starts immediately and replaces remaining time on the old plan."),
-                "payload": payment["payload"], "amount": payment["stars"]})
-        if command == "/paid" and account and self.management:
-            parts = text.split()
-            if len(parts) != 3:
-                return chat_id, _address(name, "Use /paid REFERENCE AMOUNT, for example /paid CF-EXAMPLE 75000. "
-                                         "Use the reference you received from /pay.")
-            try:
-                payment = self.management.report_payment(user_id, parts[1], parts[2])
-            except ValueError as exc:
-                return chat_id, _address(name, str(exc))
-            return chat_id, _address(name, f"Payment reported: {payment['currency']} {payment['claimed_amount']} "
-                                     f"for {PLANS[payment['plan_code']].name}, reference {payment['reference']}. "
-                                     "The administrator will verify the transfer before activating your plan.")
         if command == "/editprofile" and account:
             self.accounts.edit_profile(user_id)
-            return chat_id, _address(name, "What is your full name? Send /skip to leave it blank.")
+            skip = "keep your current name" if name else "leave it blank"
+            return chat_id, _address(name, f"What is your full name? Send /skip to {skip}.")
         if command == "/profile" and account:
             remaining = (f"Search results remaining today: {max(account.plan.daily_results - self.accounts.used_today(user_id), 0)}"
                          if account.plan.daily_results is not None else "Search results: Unlimited")
-            vin_used, vin_period_end = self.accounts.vin_allowance_status(user_id)
-            vin_remaining = (f"VIN checks remaining: {max(account.plan.vin_checks_per_payment - vin_used, 0)}"
-                             if account.plan.vin_checks_per_payment is not None else "VIN checks: Unlimited")
+            allowance = account.plan.vin_checks_per_payment
+            vin_used, vin_period_end = self.accounts.vin_allowance_status(user_id) if allowance else (0, None)
+            credits = self.accounts.vin_credits(user_id)
+            vin_remaining = f"VIN checks remaining: {max(allowance - vin_used, 0) + credits}"
             final_expiry = account.plan_expires_at
             if final_expiry and final_expiry.tzinfo is None:
                 final_expiry = final_expiry.replace(tzinfo=timezone.utc)
-            if (vin_period_end and account.plan.vin_checks_per_payment is not None and final_expiry
-                    and vin_period_end < final_expiry):
+            if vin_period_end and final_expiry and vin_period_end < final_expiry:
                 vin_remaining += f"\nVIN allowance renews: {_format_expiry(vin_period_end, self.accounts.timezone)}"
             expiry = (f"\nExpires: {_format_expiry(account.plan_expires_at, self.accounts.timezone)}"
                       if account.plan.code != "free" and account.plan_expires_at else "")
+            upcoming = self.accounts.upcoming_periods(user_id)
+            future = (f"\nNext paid period: {PLANS[upcoming[0]['plan_code']].name}, "
+                      f"{_format_expiry(upcoming[0]['starts_at'], self.accounts.timezone)} to "
+                      f"{_format_expiry(upcoming[0]['ends_at'], self.accounts.timezone)}"
+                      + (f" ({len(upcoming)} prepaid periods remaining)" if len(upcoming) > 1 else "")) if upcoming else ""
             return chat_id, _address(name, f"Plan: {account.plan.name}{expiry}\n{remaining}\n{vin_remaining}\n"
-                                     f"Email: {account.email or 'Not provided'}\n"
+                                     f"Email: {account.email or 'Not provided'}{future}\n"
                                      f"{'Telegram ID' if channel == 'telegram' else 'Account ID'}: {user_id}")
         if command == "/schedule" and account:
             if not account.plan.scheduled_searches:
+                if self.schedules and text.partition(" ")[2].strip():
+                    self.schedules.save_upgrade_request(user_id, request_id, text)
                 return chat_id, _address(name, self._schedule_upgrade_message(user_id, channel))
             if not self.schedules:
                 return chat_id, _address(name, "Scheduled searches are not configured yet.")
@@ -834,6 +696,21 @@ class ConversationService:
             lines.extend(f"{row['schedule_id']} — {row['local_time']} {row['timezone_name']}: {row['criteria']}" for row in rows)
             lines.append("Remove one with /unschedule ID.")
             return chat_id, _address(name, "\n".join(lines))
+        if command == "/resume_schedule" and account and self.schedules:
+            if not account.plan.scheduled_searches:
+                return chat_id, _address(name, self._schedule_upgrade_message(user_id, channel))
+            pending = self.schedules.upgrade_request(user_id)
+            if not pending:
+                return chat_id, _address(name, "There is no saved schedule request. Send /schedule to start one.")
+            replay = {"update_id": "resume:" + pending["request_id"],
+                      "message": {"chat": {"id": chat_id, "type": "private"},
+                                  "from": {"id": user_id}, "text": pending["request_text"]}}
+            if channel == "website":
+                replay["_channel"] = "website"
+            result = await self.respond(replay)
+            if result and not str(result[1]).endswith((SCHEDULE_FAILURE, SEARCH_UNAVAILABLE, FAILURE)):
+                self.schedules.clear_upgrade_request(pending["user_id"], pending["request_id"])
+            return result
         if command == "/unschedule" and account and self.schedules:
             schedule_id = text.partition(" ")[2].strip()
             if not schedule_id:
@@ -842,9 +719,17 @@ class ConversationService:
             return chat_id, _address(name, "Scheduled search removed." if removed else "No matching scheduled search found.")
         if command == "/cancel" and account and self.schedules and self.schedules.has_draft(user_id):
             self.schedules.clear_draft(user_id)
+            pending = self.schedules.upgrade_request(user_id)
+            if pending:
+                self.schedules.clear_upgrade_request(pending["user_id"], pending["request_id"])
             if self.analytics:
                 self.analytics.tracking.clear_active(user_id, "schedule_setup")
             return chat_id, _address(name, "I cancelled the schedule setup. No new search was scheduled.")
+        if command == "/cancel" and account and self.schedules:
+            pending = self.schedules.upgrade_request(user_id)
+            if pending:
+                self.schedules.clear_upgrade_request(pending["user_id"], pending["request_id"])
+                return chat_id, _address(name, "I cancelled the saved schedule request. No search was scheduled.")
         if command in {"/new", "/clear"}:
             await self.agent.reset(chat_id, user_id)
             if account:
@@ -854,6 +739,9 @@ class ConversationService:
                 self.accounts.set_context(user_id, has_car_context=False, awaiting_clarification=False)
                 if self.schedules:
                     self.schedules.clear_draft(user_id)
+                    pending = self.schedules.upgrade_request(user_id)
+                    if pending:
+                        self.schedules.clear_upgrade_request(pending["user_id"], pending["request_id"])
             return chat_id, _address(name, "Your previous search has been cleared. What car are you looking for?")
         if command.startswith("/"):
             return chat_id, _address(name, "I don't recognise that command. Use /help to see what I can do.")
@@ -875,6 +763,9 @@ class ConversationService:
                 "cancel", "never mind", "nevermind", "forget it", "don't schedule it", "do not schedule it", "/cancel",
             }:
                 self.schedules.clear_draft(user_id)
+                pending = self.schedules.upgrade_request(user_id)
+                if pending:
+                    self.schedules.clear_upgrade_request(pending["user_id"], pending["request_id"])
                 if self.analytics:
                     self.analytics.tracking.clear_active(user_id, "schedule_setup")
                 return chat_id, _address(name, "I cancelled the schedule setup. No new search was scheduled.")
@@ -882,6 +773,8 @@ class ConversationService:
             if natural_schedule or (not scheduled and pending_schedule and
                                     is_schedule_followup(text, has_car_context=account.has_car_context)):
                 if not account.plan.scheduled_searches:
+                    if self.schedules:
+                        self.schedules.save_upgrade_request(user_id, request_id, text)
                     return chat_id, _address(name, self._schedule_upgrade_message(user_id, channel))
                 if not pending_schedule and re.match(
                     r"^(?:please\s+)?(?:cancel|remove|delete|stop|pause|turn off)\b", text, re.IGNORECASE,
@@ -901,40 +794,49 @@ class ConversationService:
                 limit = current.plan.daily_results if current else account.plan.daily_results
                 if limit is None:
                     return chat_id, _address(name, "Your plan changed. Please retry your search.")
-                plan = current.plan if current else account.plan
-                upgrade = ("Choose a paid plan to continue sooner." if plan.code == "free" else
-                           "A plan with a higher search allowance may let you continue today. Renewing or switching to "
-                           "a plan with the same limit does not reset today's usage.")
                 message = (f"You've reached your daily limit of {limit} search result{'s' if limit != 1 else ''}. "
-                           f"Your allowance resets at midnight {self.accounts.timezone.key} time. {upgrade}")
+                           f"Your allowance resets at midnight {self.accounts.timezone.key} time.")
                 return chat_id, _address(name, message + "\n\n" + self._payment_options_message(user_id, channel))
             usage_search_id = None
             log.debug("Search allowance reserved", extra={"details": {"scheduled": bool(scheduled),
-                "plan": account.plan.code, "photos": account.plan.listing_photos}})
+                "plan": account.plan.code}})
             try:
                 if self.analytics:
                     usage_search_id = (self.analytics.tracking.scheduled_run(
                         user_id, scheduled["schedule_id"], scheduled["local_day"], text,
                     ) if scheduled else self.analytics.tracking.active(user_id, "manual", text))
-                options = {"photos": account.plan.listing_photos}
+                options = {}
+                warn = False
+
+                def before_search():
+                    nonlocal warn
+                    until, warn = self.accounts.check_fair_use(user_id, request_id)
+                    if until:
+                        return (f"Manual searches are paused until {_format_expiry(until, self.accounts.timezone)} "
+                                "because of repeated rapid searches. VIN checks and support are still available.")
+                    return None
+
                 if scheduled:
                     options["session_key"] = scheduled["schedule_id"]
+                elif account.plan.code == "tier3_monthly":
+                    options["before_search"] = before_search
                 result = await self.agent.run(chat_id, user_id, text, **options)
             except Exception as exc:
                 self.accounts.finish_result(request_id, delivered=False)
                 if self.analytics:
                     usage = exc.usage if isinstance(exc, AgentExecutionError) else RunUsage()
                     self.analytics.record(user_id, request_id, self.agent.model, "error", usage, search_id=usage_search_id)
-                log.error("Agent request failed (%s)", type(exc).__name__, extra={"details": error_details(exc)})
-                return chat_id, _address(name, FAILURE)
+                if not isinstance(exc, AgentExecutionError):
+                    log.error("Agent request failed (%s)", type(exc).__name__, extra={"details": error_details(exc)})
+                return chat_id, _address(name, SEARCH_UNAVAILABLE if isinstance(exc, AgentAuthenticationError) else FAILURE)
             if result.outcome == "results" and not 1 <= result.result_count <= account.plan.listings_per_result:
                 log.error("Search returned an invalid result set (%s listings)", result.result_count)
-                result = AgentReply(incomplete_search_message(result.result_count), "no_results", 0, [], result.usage)
+                result = AgentReply(incomplete_search_message(result.result_count), "no_results", 0, result.usage)
             if self.analytics:
                 self.analytics.record(user_id, request_id, self.agent.model, result.outcome, result.usage,
                                       search_id=usage_search_id)
             log.info("Customer search completed", extra={"details": {"outcome": result.outcome,
-                "listing_count": result.result_count, "photo_count": len(result.photos),
+                "listing_count": result.result_count,
                 "usage": {"input_tokens": result.usage.input_tokens, "output_tokens": result.usage.output_tokens,
                           "web_search_calls": result.usage.web_search_calls,
                           "estimated_usd": result.usage.estimated_usd}}})
@@ -946,13 +848,12 @@ class ConversationService:
                                           awaiting_clarification=result.outcome == "clarification")
             if result.result_count == 0:
                 self.accounts.finish_result(request_id, delivered=False)
-            answer_text = result.text
-            if account.plan.listing_photos and result.result_count > len(result.photos):
-                missing = result.result_count - len(result.photos)
-                answer_text += f"\n\nI couldn't retrieve photos for {missing} listing(s)."
+            if warn:
+                result = replace(result, text="Please slow down. More than 10 rapid searches in five minutes "
+                                 "can temporarily pause manual searches.\n\n" + result.text)
             return chat_id, Delivery(
-                _address(name, ("Scheduled search:\n" if scheduled else "") + answer_text), result.photos,
-                request_id if result.result_count else None,
+                _address(name, ("Scheduled search:\n" if scheduled else "") + result.text),
+                reservation_id=request_id if result.result_count else None,
                 listings=result.listings, scheduled=bool(scheduled),
             )
         return chat_id, await self.agent.reply(chat_id, user_id, text)
@@ -979,6 +880,7 @@ async def worker(inbox: Inbox, service: ConversationService, bot: TelegramClient
         if work is None:
             await asyncio.sleep(0.25)
             continue
+        phase_started = time.monotonic()
         delivery = None
         context_token = None
         try:
@@ -991,17 +893,14 @@ async def worker(inbox: Inbox, service: ConversationService, bot: TelegramClient
             website = (work.payload or {}).get("_channel") == "website"
             channel = "website" if website else "telegram"
             context_token = set_log_context(request_id=f"{channel}:{work.update_id}", user_id=details[1])
-            log.debug("Inbox item claimed", extra={"details": {"channel": channel,
-                "phase": "prepare" if work.answer is None else "deliver", "next_part": work.next_part}})
+            log.info("Inbox item claimed", extra={"details": {"channel": channel,
+                "phase": "prepare" if work.answer is None else "deliver", "next_part": work.next_part,
+                "time_since_enqueue_ms": elapsed_since_enqueue_ms(work.payload or {})}})
             if work.answer is None:
                 typing_task = None if website else asyncio.create_task(_typing(bot, chat_id))
                 try:
                     response = await service.respond(work.payload or {})
                 except Exception as exc:
-                    message = (work.payload or {}).get("message") or {}
-                    if "successful_payment" in message or "refunded_payment" in message:
-                        # Never discard a payment receipt after a transient database failure.
-                        raise
                     # Do not log messages, credentials, provider payloads or exception URLs.
                     log.error("Agent request failed (%s)", type(exc).__name__, extra={"details": error_details(exc)})
                     response = (chat_id, FAILURE)
@@ -1015,15 +914,22 @@ async def worker(inbox: Inbox, service: ConversationService, bot: TelegramClient
                 else:
                     payload = response[1].serialize() if isinstance(response[1], Delivery) else response[1]
                     inbox.prepare(work.update_id, payload)
-                    log.debug("Reply prepared for delivery")
+                    log.info("Reply prepared for delivery", extra={"details": {
+                        "channel": channel, "processing_ms": round((time.monotonic() - phase_started) * 1000)}})
                 continue
 
-            delivery = Delivery.deserialize(work.answer)
+            delivery = Delivery.deserialize(
+                work.answer, retired_reply=lambda: service._payment_options_message(details[1], channel))
             async with service.delivery_lock(details[1]):
                 if (work.payload or {}).get("_scheduled") and not delivery.scheduled:
                     delivery = replace(delivery, scheduled=True)
-                if delivery.scheduled and work.next_part == 0:
-                    checked = service.check_scheduled_delivery(details[1], delivery)
+                if work.next_part == 0:
+                    checked = service.check_blacklisted_delivery(details[1], delivery)
+                    if checked != delivery:
+                        delivery = checked
+                        inbox.replace_answer(work.update_id, delivery.serialize())
+                if delivery.listings and work.next_part == 0:
+                    checked = service.check_listing_delivery(details[1], delivery)
                     if checked != delivery:
                         delivery = checked
                         inbox.replace_answer(work.update_id, delivery.serialize())
@@ -1031,43 +937,41 @@ async def worker(inbox: Inbox, service: ConversationService, bot: TelegramClient
                     if website_store is None:
                         raise RuntimeError("Website delivery is not configured")
                     website_store.deliver(details[1], work.update_id, delivery)
-                    log.info("Reply delivered", extra={"details": {"channel": "website", "photos": len(delivery.photos)}})
+                    log.info("Reply delivered", extra={"details": {"channel": "website",
+                        "delivery_ms": round((time.monotonic() - phase_started) * 1000),
+                        "time_since_enqueue_ms": elapsed_since_enqueue_ms(work.payload or {})}})
                     continue
                 text_parts = split_message(delivery.text)
+                if delivery.vin_reservation_id:
+                    text_parts = [rewrite_report_links(part, service.website_public_url) for part in text_parts]
                 actions = [("text", part) for part in text_parts]
-                actions.extend(("photo", photo) for photo in delivery.photos)
-                if delivery.invoice:
-                    actions.append(("invoice", delivery.invoice))
+                # Older queued replies may have sent some text or photos already.
+                # Advance their former photo slots without sending any images.
+                actions.extend(("retired_photo", None) for _ in range(delivery.legacy_photo_count))
                 for index in range(work.next_part, len(actions)):
                     kind, content = actions[index]
                     log.log(TRACE, "Sending reply part", extra={"details": {"part": index + 1,
                         "parts": len(actions), "kind": kind}})
-                    if kind == "photo":
-                        try:
-                            await bot.send_photo(chat_id, content["url"], content["caption"])
-                        except TelegramError as exc:
-                            if exc.code != 400:
-                                raise
-                            await bot.send_message(chat_id, "The listing photo could not be retrieved: " + content["caption"])
-                    elif kind == "invoice":
-                        try:
-                            await bot.send_invoice(chat_id, content)
-                        except TelegramError as exc:
-                            if exc.code != 400:
-                                raise
-                            await bot.send_message(chat_id, "Could not create that Stars invoice. Please contact us with /paysupport.")
+                    if kind == "retired_photo":
+                        pass
                     else:
-                        await bot.send_message(chat_id, content)
+                        formatted, entities, keyboard = listing_message(content, delivery.listings)
+                        if entities:
+                            await bot.send_message(chat_id, formatted, entities=entities, reply_markup=keyboard)
+                        else:
+                            await bot.send_message(chat_id, formatted)
                         if service.listing_history and delivery.listings:
                             sent = (delivery.listings if index == len(text_parts) - 1 else
                                     [item for item in delivery.listings if item.get("url", "") in content])
-                            service.listing_history.record(details[1], sent)
+                            service.listing_history.record(details[1], sent, scheduled=delivery.scheduled)
                             if sent and delivery.reservation_id and service.accounts:
                                 service.accounts.marketing.delivered_now(details[1], delivery.reservation_id, "telegram")
                     inbox.part_sent(work.update_id, index + 1)
                 service.finish_delivery(delivery, delivered=True)
                 inbox.finish(work.update_id)
-                log.info("Reply delivered", extra={"details": {"channel": "telegram", "parts": len(actions)}})
+                log.info("Reply delivered", extra={"details": {"channel": "telegram", "parts": len(actions),
+                    "delivery_ms": round((time.monotonic() - phase_started) * 1000),
+                    "time_since_enqueue_ms": elapsed_since_enqueue_ms(work.payload or {})}})
         except TelegramError as exc:
             if exc.code in {400, 403, 404}:
                 # A blocked bot or invalid chat cannot be fixed by repeating the same send.
@@ -1088,37 +992,14 @@ async def worker(inbox: Inbox, service: ConversationService, bot: TelegramClient
                 reset_log_context(context_token)
 
 
-async def _answer_checkout(service: ConversationService, bot: TelegramClient, query: dict) -> None:
-    query_id = query.get("id")
-    if not isinstance(query_id, str):
-        return
-    try:
-        valid = bool(service.stars and await asyncio.wait_for(
-            asyncio.to_thread(service.stars.validate_checkout, query, service.allowed_user_ids), timeout=4,
-        ))
-    except Exception as exc:
-        log.error("Could not validate a Stars checkout (%s)", type(exc).__name__)
-        valid = False
-    try:
-        await asyncio.wait_for(bot.answer_pre_checkout(query_id, ok=valid), timeout=4)
-    except (TelegramError, TimeoutError) as exc:
-        # The buyer can retry; pre-checkout approval never grants access.
-        log.warning("Could not answer Stars checkout (%s)", type(exc).__name__)
-
-
 async def poll(inbox: Inbox, bot: TelegramClient, service: ConversationService) -> None:
     delay = 1
     while True:
         try:
             updates = await bot.get_updates(inbox.offset())
-            # Telegram requires checkout answers within ten seconds. Do not put
-            # these behind long-running per-chat searches in the durable inbox.
-            queries = [u["pre_checkout_query"] for u in updates if isinstance(u.get("pre_checkout_query"), dict)]
-            if queries:
-                await asyncio.gather(*(_answer_checkout(service, bot, query) for query in queries))
             inbox.ingest(updates)
             if updates:
-                log.debug("Telegram updates queued", extra={"details": {"count": len(updates), "checkout_count": len(queries)}})
+                log.debug("Telegram updates queued", extra={"details": {"count": len(updates)}})
             delay = 1
         except TelegramError as exc:
             if exc.code in {401, 403, 404, 409}:
@@ -1140,8 +1021,10 @@ async def scheduler(schedules: Schedules) -> None:
 
 
 async def run_bot(inbox: Inbox, service: ConversationService, bot: TelegramClient, workers: int,
-                  schedules: Schedules | None = None, website_store=None) -> None:
-    tasks = [asyncio.create_task(poll(inbox, bot, service))]
+                  schedules: Schedules | None = None, website_store=None, *, poll_telegram: bool = True) -> None:
+    tasks = []
+    if poll_telegram:
+        tasks.append(asyncio.create_task(poll(inbox, bot, service)))
     tasks.extend(asyncio.create_task(worker(inbox, service, bot, website_store)) for _ in range(workers))
     if schedules:
         tasks.append(asyncio.create_task(scheduler(schedules)))

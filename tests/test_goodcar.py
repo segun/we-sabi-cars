@@ -29,6 +29,7 @@ class GoodCarTests(unittest.IsolatedAsyncioTestCase):
                 "success": 1, "reportId": "report-123", "content": {
                     "vin": VIN, "vehicle": {"make": "Honda", "model": "Accord"},
                     "accidents": [{"date": "2020-01-02", "description": "rear damage"}],
+                    "sharableReportLink": "https://goodcar.com/share-report/example123",
                 },
             }, "errors": []})
 
@@ -43,7 +44,8 @@ class GoodCarTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result.has_report)
             self.assertTrue(replayed.has_report)
             self.assertEqual(len(calls), 1)
-            self.assertIn("Source: GoodCar", result)
+            self.assertNotIn("goodcar", result.lower())
+            self.assertIn("https://nextline.chat/vin-report/", result)
             self.assertIn("Honda", result)
             self.assertIn("rear damage", result)
             self.assertIn("do not prove a clean history", result)

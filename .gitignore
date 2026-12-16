@@ -7,6 +7,7 @@ dist/
 .env
 .env.*
 !.env.example
+!/.env.sample
 var/
 *.sqlite3
 *.sqlite3-*

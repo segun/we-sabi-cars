@@ -16,7 +16,7 @@ from openai.types.responses.response_output_text import ResponseOutputText
 
 from car_finder.accounts import Accounts
 from car_finder.analytics import Analytics
-from car_finder.agent import CarFinderAgent, Listing, ListingLocation, ListingLocations, SearchAnswer
+from car_finder.agent import CarFinderAgent, Listing, SearchAnswer
 from car_finder.database import Database
 from car_finder.markets import SearchMarket
 from car_finder.search_flow import SearchFlow, SearchInterpretation
@@ -158,10 +158,17 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
             f"https://www.cargurus.com/Cars/listing/{number}" for number in range(3, 5)]
         rejected = ["https://app.oav.io/car/1", "https://cars.com.attacker.com/car/2"]
         answer = SearchAnswer(kind="results", message="", listings=[listing(url) for url in allowed + rejected])
-        checked = ListingLocations(locations=[ListingLocation(url=url, location="Dallas, TX") for url in allowed])
         self.finder.agent.model = ScriptedModel([(answer, allowed + rejected, []) for _ in range(runs)])
-        self.finder.location_agent.model = ScriptedModel([(checked, allowed, allowed) for _ in range(runs)])
         return allowed, rejected
+
+    async def test_location_command_accepts_an_ai_interpreted_city_not_in_a_local_list(self):
+        sandton = SearchMarket(scope="market", user_location="Sandton", country_code="ZA",
+                               city="Sandton", region=None, restricted_sites=[])
+        self.finder.criteria_agent.model = ScriptedModel([(interpretation(place=sandton, latest=True), [], [])])
+        _, reply = await self.service.respond(update(30, "/locations default Sandton"))
+        self.assertIn("Sandton is now your default", reply)
+        self.assertEqual(self.finder.preferences.default_location(42).country_code, "ZA")
+        self.assertEqual(self.accounts.used_today(42), 0)
 
     async def test_manage_sites_by_number_or_domain_without_partial_changes(self):
         async def send(number, text):
@@ -190,7 +197,10 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
         self.service.analytics = analytics
         lagos = SearchMarket(scope="market", user_location="Lagos, Nigeria", country_code="NG",
                              city="Lagos", region=None, restricted_sites=[])
-        self.finder.criteria_agent.model = ScriptedModel([(interpretation(place=lagos, latest=True), [], [])])
+        self.finder.criteria_agent.model = ScriptedModel([
+            (interpretation(place=lagos, latest=True), [], []),
+            (interpretation(place=None, latest=True), [], []),
+        ])
         _, reply = await self.service.respond(update(10, "/locations default Lagos, Nigeria"))
         self.assertIn("now your default", reply)
         self.assertEqual(self.finder.preferences.default_location(42).user_location, "Lagos, Nigeria")
@@ -199,7 +209,7 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.finder.preferences.default_location(42).user_location, "Lagos, Nigeria")
         self.assertIn("cleared", (await self.service.respond(update(12, "/locations default off")))[1])
         self.assertIn("now your default", (await self.service.respond(update(13, "/locations default lagos, nigeria")))[1])
-        self.assertEqual(len(self.finder.criteria_agent.model.inputs), 1)
+        self.assertEqual(len(self.finder.criteria_agent.model.inputs), 2)
         self.assertIn("Removed", (await self.service.respond(update(14, "/locations remove Lagos, Nigeria")))[1])
         self.assertIsNone(self.finder.preferences.default_location(42))
         self.assertEqual(self.accounts.used_today(42), 0)
@@ -216,10 +226,8 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
         preferences.set_selected_default_sites(42, ["cars.com"])
         urls = [f"https://cars.com/car/{number}" for number in range(5)]
         answer = SearchAnswer(kind="results", message="", listings=[listing(url) for url in urls])
-        checked = ListingLocations(locations=[ListingLocation(url=url, location="Dallas, TX") for url in urls])
         self.finder.criteria_agent.model = ScriptedModel([(interpretation(), [], []) for _ in range(2)])
         self.finder.agent.model = ScriptedModel([(answer, urls, []) for _ in range(2)])
-        self.finder.location_agent.model = ScriptedModel([(checked, urls, urls) for _ in range(2)])
 
         manual = await self.finder.run(42, 42, "Find a Toyota Camry")
         scheduled = await self.finder.run(42, 42, "Find a Toyota Camry", session_key="daily-1")
@@ -236,14 +244,8 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
             (interpretation(make="Honda", model="Accord"), [], []),
             (interpretation(make="Honda", model="Accord"), [], []),
         ])
-        _, first = await self.service.respond(update(1, "Find a Toyota Camry in USA on cars.com, cargurus.com"))
-        self.assertIn("default search location", first.text)
-        self.assertEqual(len(self.finder.agent.model.inputs), 0)
-        _, second = await self.service.respond(update(2, "no"))
-        self.assertIn("saved sites by default", second.text)
-        self.assertEqual(self.accounts.used_today(42), 0)
-        _, result = await self.service.respond(update(3, "no"))
-        self.assertEqual(result.reservation_id, "telegram:3")
+        _, result = await self.service.respond(update(1, "Find a Toyota Camry in USA on cars.com, cargurus.com"))
+        self.assertEqual(result.reservation_id, "telegram:1")
         self.service.finish_delivery(result, delivered=True)
         for url in allowed:
             self.assertIn(url, result.text)
@@ -256,11 +258,9 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("saved location", question.text)
         _, listed = await self.service.respond(update(5, "/locations"))
         self.assertIn("1. USA", listed)
-        _, sites_question = await self.service.respond(update(6, "1"))
-        self.assertIn("Use your saved sites", sites_question.text)
-        _, second_result = await self.service.respond(update(7, "yes"))
+        _, second_result = await self.service.respond(update(6, "1"))
         self.service.finish_delivery(second_result, delivered=True)
-        self.assertIn("Sites: cars.com, cargurus.com", second_result.text)
+        self.assertIn("Sites: Any suitable site", second_result.text)
 
         self.assertIn("now your default", (await self.service.respond(update(8, "/locations default 1")))[1])
         self.assertIn("used by default", (await self.service.respond(update(9, "/sites default on")))[1])
@@ -270,7 +270,7 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Sites: cars.com, cargurus.com", default_result.text)
         self.assertEqual(len(self.finder.agent.model.inputs), 3)
 
-    async def test_missing_model_and_no_preferred_sites_continue_without_restriction(self):
+    async def test_make_alone_searches_without_an_optional_model_or_sites_question(self):
         self.finder.criteria_agent.model = ScriptedModel([
             (interpretation(make="Toyota", model=None, place=market(), latest=True), [], []),
             (interpretation(make="Toyota", model="Camry", intent="refine_search"), [], []),
@@ -278,34 +278,24 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
         urls = ["https://cars.com/car/1", "https://app.oav.io/car/2"] + [
             f"https://cars.com/car/{number}" for number in range(3, 6)]
         answer = SearchAnswer(kind="results", message="", listings=[listing(url) for url in urls])
-        verified = ListingLocations(locations=[ListingLocation(url=url, location="Dallas, TX") for url in urls])
         self.finder.agent.model = ScriptedModel([(answer, urls, [])])
-        self.finder.location_agent.model = ScriptedModel([(verified, urls, urls)])
-        _, model_question = await self.service.respond(update(20, "Find a Toyota in USA"))
-        self.assertIn("What model", model_question.text)
-        _, location_question = await self.service.respond(update(21, "Camry"))
-        self.assertIn("default search location", location_question.text)
-        _, sites_question = await self.service.respond(update(22, "yes"))
-        self.assertIn("preferred sites", sites_question.text)
-        self.assertEqual(len(self.finder.agent.model.inputs), 0)
-        _, result = await self.service.respond(update(23, "no"))
+        _, result = await self.service.respond(update(20, "Find a Toyota in USA"))
         self.assertIn("Sites: Any suitable site", result.text)
         self.assertIn(urls[0], result.text)
         self.assertIn(urls[1], result.text)
+        self.assertEqual(len(self.finder.agent.model.inputs), 1)
 
-    async def test_website_messages_support_the_same_questions_and_site_management(self):
+    async def test_website_search_saves_explicit_sites_and_keeps_accounts_separate(self):
         store = WebsiteStore(self.database)
         token = store.register("Website user", "web@example.com", "password-123")
         website_user = store.session(token)["user_id"]
         self.finder.criteria_agent.model = ScriptedModel([
-            (interpretation(place=market(), latest=True), [], []),
+            (interpretation(place=market(), latest=True, site_action="specified", sites=["cars.com", "cargurus.com"]), [], []),
         ])
-        _, first = await self.service.respond(update(30, "Find a Toyota Camry in USA", channel="website", user=website_user))
-        self.assertIn("default search location", first.text)
-        _, question = await self.service.respond(update(31, "no", channel="website", user=website_user))
-        self.assertIn("preferred sites", question.text)
-        _, sites = await self.service.respond(update(32, "cars.com, cargurus.com", channel="website", user=website_user))
-        self.assertIn("saved sites by default", sites.text)
+        url = "https://cars.com/car/1"
+        self.finder.agent.model = ScriptedModel([(SearchAnswer(kind="results", message="", listings=[listing(url)]), [url], [])])
+        _, first = await self.service.respond(update(30, "Find a Toyota Camry in USA on cars.com, cargurus.com", channel="website", user=website_user))
+        self.assertIn(url, first.text)
         _, listed = await self.service.respond(update(33, "/sites", channel="website", user=website_user))
         self.assertIn("1. cars.com", listed)
         self.assertIn("2. cargurus.com", listed)
@@ -340,12 +330,8 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
         urls = ["https://cars.com/car/1", "https://app.oav.io/car/2"] + [
             f"https://cars.com/car/{number}" for number in range(3, 6)]
         answer = SearchAnswer(kind="results", message="", listings=[listing(url) for url in urls])
-        checked = ListingLocations(locations=[ListingLocation(url=url, location="Dallas, TX") for url in urls])
         self.finder.agent.model = ScriptedModel([(answer, urls, [])])
-        self.finder.location_agent.model = ScriptedModel([(checked, urls, urls)])
-        _, question = await self.service.respond(update(41, "Find a Toyota Camry"))
-        self.assertIn("Use your saved sites", question.text)
-        _, result = await self.service.respond(update(42, "no"))
+        _, result = await self.service.respond(update(41, "Find a Toyota Camry"))
         self.assertIn("Sites: Any suitable site", result.text)
         self.assertIn(urls[1], result.text)
 
@@ -360,16 +346,12 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
         urls = [f"https://autotrader.ca/car/{number}" for number in range(5)]
         cars = [listing(url).model_copy(update={"location": "Toronto, ON"}) for url in urls]
         answer = SearchAnswer(kind="results", message="", listings=cars)
-        checked = ListingLocations(locations=[ListingLocation(url=url, location="Toronto, ON") for url in urls])
         self.finder.agent.model = ScriptedModel([(answer, urls, [])])
-        self.finder.location_agent.model = ScriptedModel([(checked, urls, urls)])
         _, question = await self.service.respond(update(45, "Find a Toyota Camry"))
         self.assertIn("Nigeria", question.text)
-        _, new_default = await self.service.respond(update(46, "Canada"))
-        self.assertIn("Canada as your default", new_default.text)
-        _, result = await self.service.respond(update(47, "yes"))
+        _, result = await self.service.respond(update(46, "Canada"))
         self.assertIn("Search location: Canada", result.text)
-        self.assertEqual(self.finder.preferences.default_location(42).user_location, "Canada")
+        self.assertIsNone(self.finder.preferences.default_location(42))
 
     async def test_invalid_site_does_not_silently_use_saved_default(self):
         self.finder.preferences.add_location(42, market())
@@ -395,9 +377,7 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
         allowed = [f"https://cars.com/car/{number}" for number in range(5)]
         rejected = "https://app.oav.io/car/2"
         answer = SearchAnswer(kind="results", message="", listings=[listing(url) for url in allowed + [rejected]])
-        checked = ListingLocations(locations=[ListingLocation(url=url, location="Dallas, TX") for url in allowed])
         self.finder.agent.model = ScriptedModel([(answer, allowed + [rejected], [])])
-        self.finder.location_agent.model = ScriptedModel([(checked, allowed, allowed)])
         _, result = await self.service.respond(update(44, "Find a Toyota Camry on cars.com"))
         self.assertTrue(all(url in result.text for url in allowed))
         self.assertNotIn(rejected, result.text)
@@ -408,12 +388,12 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.finder.agent.model = ScriptedModel([])
         result = await self.finder.run(42, 42, "Find a Toyota Camry in USA on cars dot com", session_key="schedule-2")
-        self.assertIn("valid website domains", result.text)
+        self.assertIn("valid website domain", result.text)
         self.assertEqual(self.finder.agent.model.inputs, [])
 
     async def test_openai_preflight_uses_the_structured_schema_without_web_tools(self):
         requests = []
-        output = interpretation(make="Toyota", model=None, place=market(), latest=True)
+        output = interpretation(make="Toyota", model=None, place=None, latest=False)
 
         def handle(request):
             requests.append(json.loads(request.content))
@@ -431,8 +411,8 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
             client = AsyncOpenAI(api_key="test", http_client=transport, max_retries=0)
             self.finder.criteria_agent.model = OpenAIResponsesModel("gpt-6.2-astra", client)
             self.finder.agent.model = ScriptedModel([])
-            result = await self.finder.run(42, 42, "Find a Toyota in USA")
-        self.assertIn("What model", result.text)
+            result = await self.finder.run(42, 42, "Find a Toyota")
+        self.assertIn("Where should I search", result.text)
         self.assertEqual(requests[0].get("tools", []), [])
         self.assertEqual(requests[0]["text"]["format"]["type"], "json_schema")
         self.assertEqual(self.finder.agent.model.inputs, [])

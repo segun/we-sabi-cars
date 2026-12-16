@@ -15,10 +15,10 @@ const elements = new Map();
 const element = selector => { if (!elements.has(selector)) elements.set(selector, new Element()); return elements.get(selector); };
 const saveButton = new Element();
 const document = {hidden: false, handlers: {}, querySelector: element, querySelectorAll() {return [];}, addEventListener(type, handler) {this.handlers[type] = handler;}};
-const roles = ["criteria", "conversation", "search", "photo_search", "location", "schedule"];
+const roles = ["criteria", "conversation", "search", "schedule"];
 const settings = {
   roles: roles.map(id => ({id, label: id === "search" ? "Search agent" : id})),
-  models: Object.fromEntries(roles.map(id => [id, ["search", "photo_search", "location"].includes(id) ? "gpt-6.1-terra" : "gpt-6-luna"])),
+  models: Object.fromEntries(roles.map(id => [id, ["search", "location"].includes(id) ? "gpt-6.1-terra" : "gpt-6-luna"])),
   options: [
     {id:"gpt-6-luna", label:"GPT-6 Luna", input:"0.10", output:"0.50"},
     {id:"gpt-6.1-terra", label:"GPT-6.1 Terra", input:"1.00", output:"5.00"},

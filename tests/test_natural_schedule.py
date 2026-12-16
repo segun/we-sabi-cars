@@ -3,8 +3,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+import httpx2
+from agents.models.openai_responses import OpenAIResponsesModel
+from openai import AsyncOpenAI
+
 from car_finder.accounts import Accounts
-from car_finder.agent import ScheduleInterpretation, ScheduleReply
+from car_finder.agent import CarFinderAgent, ScheduleInterpretation, ScheduleReply
 from car_finder.analytics import Analytics, RunUsage
 from car_finder.database import Database
 from car_finder.schedules import Schedules
@@ -74,6 +78,59 @@ class NaturalScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.schedules.list_for_user(42)), 1)
         self.assertEqual(self.accounts.used_today(42), 0)
 
+    async def test_expired_key_does_not_save_a_schedule_or_leak_credentials(self):
+        def denied(request):
+            return httpx2.Response(401, json={"error": {
+                "code": "expired_secret_key", "type": "invalid_request_error",
+                "message": "Expired key sk-secret-material-do-not-log",
+            }})
+
+        request = update(200, "find me a mercedex benz gle 450 not more than 75 million naira in Lagos. "
+                         "report to me everyday at 10am with your findings")
+        request["_channel"] = "website"
+        self.accounts.set_plan(42, "tier3_monthly", datetime.now(timezone.utc) + timedelta(days=30))
+        agent = CarFinderAgent(str(Path(self.temp.name) / "product.db"), "gpt-6-luna")
+        service = ConversationService(agent, accounts=self.accounts, analytics=self.analytics, schedules=self.schedules)
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(denied)) as transport:
+            client = AsyncOpenAI(api_key="test", http_client=transport, max_retries=0)
+            agent.schedule_agent.model = OpenAIResponsesModel("gpt-6-luna", client)
+            with self.assertLogs("car_finder", level="ERROR") as logs:
+                _, response = await service.respond(request)
+            self.assertEqual(len(logs.records), 1)
+            self.assertIn("OpenAI 401, expired_secret_key", logs.output[0])
+            self.assertIn("OPENAI_API_KEY", logs.output[0])
+            self.assertNotIn("secret-material", str(logs.output) + str(logs.records[0].details) + response)
+            self.assertNotIn("OpenAI", response)
+            self.assertIn("No new search was scheduled", response)
+            self.assertEqual(self.schedules.list_for_user(42), [])
+            self.assertEqual(self.accounts.used_today(42), 0)
+            agent.criteria_agent.model = agent.schedule_agent.model
+            with self.assertLogs("car_finder", level="ERROR") as search_logs:
+                _, message = await service.respond(update(201, "Find a Mercedes-Benz GLE 450 in Lagos"))
+            self.assertIn("temporarily unavailable", message)
+            self.assertIn("expired_secret_key", search_logs.output[0])
+            self.assertEqual(self.accounts.used_today(42), 0)
+
+        agent, service = self.service(interpretation(local_time="10:00", criteria="Mercedes-Benz GLE 450 in Lagos up to ₦75m"))
+        request["update_id"] = 202
+        _, confirmation = await service.respond(request)
+        self.assertIn("10:00 Africa/Lagos", confirmation)
+        self.assertEqual((await service.respond(request))[1], confirmation)
+        self.assertEqual(len(agent.calls), 1)
+        self.assertEqual(len(self.schedules.list_for_user(42)), 1)
+
+    async def test_failed_schedule_resume_keeps_the_pending_request(self):
+        _, service = self.service()
+        self.schedules.save_upgrade_request(42, "telegram:80", "Find a GLE 450 in Lagos every day at 10am")
+        with self.assertLogs("car_finder.service", level="ERROR"):
+            _, message = await service.respond(update(81, "/resume_schedule"))
+        self.assertIn("No new search was scheduled", message)
+        self.assertIsNotNone(self.schedules.upgrade_request(42))
+        _, service = self.service(interpretation(local_time="10:00"))
+        _, confirmation = await service.respond(update(82, "/resume_schedule"))
+        self.assertIn("10:00 Africa/Lagos", confirmation)
+        self.assertIsNone(self.schedules.upgrade_request(42))
+
     async def test_previous_search_and_explicit_timezone(self):
         self.accounts.set_context(42, has_car_context=True, awaiting_clarification=False)
         agent, service = self.service(interpretation(timezone_name="Europe/London"))
@@ -105,7 +162,7 @@ class NaturalScheduleTests(unittest.IsolatedAsyncioTestCase):
         agent, service = self.service()
         self.accounts.set_plan(42, "free", None)
         _, denied = await service.respond(update(105, "Find a GLE 450 every day at 7am"))
-        self.assertIn("Tier 2 and Tier 3", denied)
+        self.assertIn("scheduled searches", denied)
         self.accounts.set_plan(42, "tier2_monthly", datetime.now(timezone.utc) + timedelta(days=30))
         _, unsupported = await service.respond(update(106, "Find a GLE 450 every Tuesday at 7am"))
         self.assertIn("aren't supported", unsupported)

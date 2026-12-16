@@ -11,8 +11,6 @@ AGENT_ROLES = (
     ("criteria", "Criteria interpreter"),
     ("conversation", "Conversation agent"),
     ("search", "Search agent"),
-    ("photo_search", "Search agent for plans with photos"),
-    ("location", "Location verifier"),
     ("schedule", "Schedule assistant"),
 )
 
@@ -43,7 +41,8 @@ class AgentModelStore:
         return replace(defaults, **overrides)
 
     def describe(self, defaults: AgentModels) -> dict:
-        return {"models": asdict(self.resolve(defaults)),
+        models = asdict(self.resolve(defaults))
+        return {"models": {role: models[role] for role, _ in AGENT_ROLES},
                 "roles": [{"id": role, "label": label} for role, label in AGENT_ROLES],
                 "options": list(MODEL_OPTIONS)}
 

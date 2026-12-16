@@ -6,14 +6,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 import uuid
-from unittest.mock import AsyncMock, patch
 
 from car_finder.accounts import Accounts
-from car_finder.agent import CarFinderAgent, ListingLocation, ListingLocations, SearchAnswer, _valid_listings
+from car_finder.agent import CarFinderAgent, SearchAnswer, _valid_listings
 from car_finder.app_logging import LogStore, SharedLogHandler, reset_log_context, set_log_context
 from car_finder.database import Database
 from car_finder.listing_history import clean_listing_url, listing_url_key
-from car_finder.markets import SearchMarket, listing_matches_market
+from car_finder.markets import SearchMarket
 from car_finder.search_flow import SearchInterpretation, is_repeat_search
 from car_finder.search_preferences import SearchContext
 from car_finder.service import ConversationService, worker
@@ -29,21 +28,13 @@ def update(number, text):
 
 
 class SouthAfricanGeographyTests(unittest.TestCase):
-    def test_listing_locations_are_recognized_without_assuming_the_country_from_the_site(self):
-        south_africa = market("South Africa", country="ZA")
-        for location in ("Durban Central", "Bredell", "Meyerton Central", "Gauteng, Kempton Park",
-                         "Durban, KwaZulu-Natal", "Robertsham, Johannesburg"):
-            with self.subTest(location=location):
-                self.assertTrue(listing_matches_market(location, south_africa))
-        for location in ("Durban", "Durban, Manitoba", "Lagos, Nigeria", "Unknown"):
-            with self.subTest(location=location):
-                self.assertFalse(listing_matches_market(location, south_africa))
-
     def test_marketplace_search_pages_are_not_individual_listings(self):
         urls = ["https://www.autotrader.co.za/cars-for-sale/toyota/prius",
                 "https://www.cars.co.za/usedcars/Toyota/Prius/",
                 "https://www.autotrader.co.za/car-for-sale/toyota/prius/hybrid/28231436"]
-        answer = SearchAnswer(kind="results", message="", listings=[candidate(url, "Durban Central") for url in urls])
+        answer = SearchAnswer(kind="results", message="", listings=[
+            candidate(url, "Durban Central").model_copy(update={"individual_listing": index == 2})
+            for index, url in enumerate(urls)])
         evidence = [{"output": [{"type": "web_search_call", "action": {
             "type": "search", "sources": [{"url": url} for url in urls],
         }}]}]
@@ -56,7 +47,7 @@ class SouthAfricanGeographyTests(unittest.TestCase):
         self.assertEqual(clean_listing_url(decorated), url)
         self.assertEqual(listing_url_key(decorated), listing_url_key(url))
         self.assertEqual(candidate(decorated).url, url)
-        self.assertEqual(ListingLocation(url=decorated, location="Durban Central").url, url)
+        self.assertEqual(candidate(decorated, "Durban Central").url, url)
         self.assertIsNone(clean_listing_url(f"{url} ([other](https://other.example/car))"))
         self.assertIsNone(listing_url_key("https://example.com/car another"))
         encoded = "https://autochek.africa/ng/cars-for-sale/toyota/prius-%28phev%29/id123"
@@ -95,19 +86,12 @@ class SouthAfricanConversationTests(unittest.IsolatedAsyncioTestCase):
                 candidate(url, location) for url, location in zip(urls, places)])
             none = SearchAnswer(kind="no_results", message="", listings=[])
             finder.agent.model = ScriptedModel([(answer, urls, []), (none, [], []), (none, [], [])])
-            checked = ListingLocations(locations=[ListingLocation(url=url, location=location)
-                                                  for url, location in zip(urls, places)])
-            finder.location_agent.model = ScriptedModel([(checked, urls, urls)])
             service = ConversationService(finder, accounts=accounts)
             task = asyncio.create_task(worker(inbox, service, None, store))
             try:
                 store.enqueue(user_id, "a toyota prius from South Africa", str(uuid.uuid4()))
                 async with asyncio.timeout(6):
                     while len(store.messages(user_id)[0]) < 2:
-                        await asyncio.sleep(.03)
-                store.enqueue(user_id, "no", str(uuid.uuid4()))
-                async with asyncio.timeout(6):
-                    while len(store.messages(user_id)[0]) < 4:
                         await asyncio.sleep(.03)
                 messages, pending = store.messages(user_id)
                 self.assertFalse(pending)
@@ -121,7 +105,7 @@ class SouthAfricanConversationTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(task, return_exceptions=True)
                 inbox.close()
 
-    async def test_photo_search_is_localized_and_extracts_verified_listing_links(self):
+    async def test_scheduled_search_is_localized_and_uses_text_search(self):
         with TemporaryDirectory() as directory:
             finder = CarFinderAgent(str(Path(directory) / "test.db"), "test")
             interpreted = SearchInterpretation(intent="new_search", make="Toyota", model="Prius",
@@ -131,22 +115,17 @@ class SouthAfricanConversationTests(unittest.IsolatedAsyncioTestCase):
             url = "https://www.autotrader.co.za/car-for-sale/toyota/prius/hybrid/28231436"
             wrong = "https://jiji.ng/lagos/cars/wrong-location"
             answer = SearchAnswer(kind="results", message="", listings=[
-                candidate(url, "Durban Central"), candidate(wrong, "Lagos, Nigeria")])
+                candidate(url, "Durban Central").model_copy(update={"location_match": "match"}),
+                candidate(wrong, "Lagos, Nigeria").model_copy(update={"location_match": "mismatch"})])
             none = SearchAnswer(kind="no_results", message="", listings=[])
-            finder.photo_agent.model = search = ScriptedModel([(answer, [url, wrong], []), (none, [], []), (none, [], [])])
-            checked = ListingLocations(locations=[ListingLocation(url=url, location="Durban Central"),
-                                                  ListingLocation(url=wrong, location="Lagos, Nigeria")])
-            finder.location_agent.model = ScriptedModel([(checked, [url, wrong], [url, wrong])])
-            photo = {"url": "https://images.example/prius.jpg", "caption": "2022 Toyota RAV4\n" + url}
-            with patch("car_finder.agent.ListingPhotoExtractor") as extractor:
-                extractor.return_value.extract = AsyncMock(return_value=[photo])
-                result = await finder.run(42, 42, "Find a Toyota Prius in South Africa", photos=True, session_key="daily")
-                extractor.return_value.extract.assert_awaited_once_with([("2022 Toyota RAV4", url)])
+            finder.agent.model = search = ScriptedModel([(answer, [url, wrong], []), (none, [], []), (none, [], [])])
+            result = await finder.run(42, 42, "Find a Toyota Prius in South Africa", session_key="daily")
             self.assertEqual(result.result_count, 1)
-            self.assertEqual(result.photos, [photo])
+            self.assertIn(url, result.text)
+            self.assertNotIn(wrong, result.text)
             self.assertEqual(search.tool_snapshots[0][0].user_location,
                              {"type": "approximate", "country": "ZA"})
-            self.assertIsNone(search.tool_snapshots[0][0].search_content_types)
+            self.assertEqual(search.tool_snapshots[0][0].search_content_types, ["text"])
 
     async def test_retry_recovers_location_from_a_conversation_already_corrupted_by_old_code(self):
         with TemporaryDirectory() as directory:
@@ -178,9 +157,7 @@ class SouthAfricanConversationTests(unittest.IsolatedAsyncioTestCase):
             url = "https://www.autotrader.co.za/car-for-sale/toyota/prius/hybrid/28231436"
             answer = SearchAnswer(kind="results", message="", listings=[candidate(url, "Durban Central")])
             none = SearchAnswer(kind="no_results", message="", listings=[])
-            verified = ListingLocations(locations=[ListingLocation(url=url, location="Durban Central")])
             finder.agent.model = search = ScriptedModel([(answer, [url], []), (none, [], []), (none, [], [])])
-            finder.location_agent.model = ScriptedModel([(verified, [url], [url])])
             _, delivery = await ConversationService(finder, accounts=accounts).respond(update(100, "try again"))
             self.assertIn("Search location: South Africa", delivery.text)
             self.assertIn(url, delivery.text)
@@ -218,28 +195,15 @@ class SouthAfricanConversationTests(unittest.IsolatedAsyncioTestCase):
                     "https://www.autotrader.co.za/car-for-sale/toyota/prius/hybrid/28596963"]
             wrong = "https://jiji.ng/lagos/cars/toyota-prius-123"
             category = "https://www.cars.co.za/usedcars/Toyota/Prius/"
-            # The first model's location can be wrong. The independent check is authoritative.
             first = SearchAnswer(kind="results", message="", listings=[
-                candidate(urls[0], "Lagos, Nigeria"), candidate(urls[1], "Bredell"),
-                candidate(urls[2], "Meyerton Central"), candidate(wrong, "Lagos, Nigeria"),
-                candidate(category, "Durban Central"),
+                candidate(urls[0], "Durban Central").model_copy(update={"location_match": "match"}),
+                candidate(urls[1], "Bredell").model_copy(update={"location_match": "match"}),
+                candidate(urls[2], "Meyerton Central").model_copy(update={"location_match": "match"}),
+                candidate(wrong, "Lagos, Nigeria").model_copy(update={"location_match": "mismatch"}),
+                candidate(category, "Durban Central").model_copy(update={"individual_listing": False}),
             ])
-            nothing = SearchAnswer(kind="no_results", message="", listings=[])
             all_urls = urls + [wrong, category]
-            finder.agent.model = search = ScriptedModel([
-                (first, all_urls, []), (nothing, [], []), (nothing, [], []),
-                (first, all_urls, []), (nothing, [], []), (nothing, [], []),
-            ])
-            checked_urls = urls + [wrong]
-            verified = ListingLocations(locations=[
-                ListingLocation(url=urls[0], location="Durban Central"),
-                ListingLocation(url=urls[1], location="Bredell"),
-                ListingLocation(url=urls[2], location="Meyerton Central"),
-                ListingLocation(url=wrong, location="Lagos, Surulere"),
-            ])
-            finder.location_agent.model = ScriptedModel([
-                (verified, checked_urls, checked_urls), (verified, checked_urls, checked_urls),
-            ])
+            finder.agent.model = search = ScriptedModel([(first, all_urls, []), (first, all_urls, [])])
             service = ConversationService(finder, accounts=accounts)
             store = LogStore(database)
             store.set_level("DEBUG")
@@ -251,9 +215,7 @@ class SouthAfricanConversationTests(unittest.IsolatedAsyncioTestCase):
             logger.addHandler(handler)
             token = set_log_context(request_id="website:prius", user_id=42)
             try:
-                _, question = await service.respond(update(1, "a toyota prius from South Africa"))
-                self.assertIn("preferred sites", question.text)
-                _, result = await service.respond(update(2, "no"))
+                _, result = await service.respond(update(1, "a toyota prius from South Africa"))
                 self.assertIn("Found: 3 listings", result.text)
                 self.assertTrue(all(url in result.text for url in urls))
                 self.assertNotIn(wrong, result.text)
@@ -265,21 +227,18 @@ class SouthAfricanConversationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Search location: South Africa", retry.text)
                 self.assertIn("Found: 3 listings", retry.text)
                 self.assertEqual(len(interpreter.inputs), 1)
-                retry_prompt = search.inputs[3][-1]["content"]
+                retry_prompt = search.inputs[1][-1]["content"]
                 self.assertIn('"country_code": "ZA"', retry_prompt)
-                self.assertEqual(search.tool_snapshots[3][0].user_location,
+                self.assertEqual(search.tool_snapshots[1][0].user_location,
                                  {"type": "approximate", "country": "ZA"})
                 self.assertIn('"search_only_sites": []', retry_prompt)
-                self.assertIn("autotrader.co.za", retry_prompt)
-                self.assertIn("cars.co.za", retry_prompt)
+                self.assertNotIn("Useful starting points", retry_prompt)
                 handler.queue.join()
                 logs = store.search(request_id="website:prius", limit=200)["logs"]
                 screen = [row for row in logs if row["message"] == "Listing candidate screening"]
-                decisions = [row for row in logs if row["message"] == "Listing location decision"]
-                self.assertTrue(any(row["details"]["reason"] == "marketplace_search_page_not_individual_listing"
+                self.assertTrue(any(row["details"]["reason"] == "not_an_individual_listing"
                                     for row in screen))
-                self.assertTrue(any(row["details"]["reason"] == "wrong_country" for row in decisions))
-                self.assertTrue(any(row["details"]["reason"] == "verified" for row in decisions))
+                self.assertTrue(any(row["details"]["reason"] == "outside_requested_market" for row in screen))
                 self.assertTrue(any(row["message"] == "Web search action completed" for row in logs))
                 self.assertTrue(all(row["details"].get("search_pass") != "[redacted]" for row in screen))
                 self.assertIn("Repeating the previous search", [row["message"] for row in logs])

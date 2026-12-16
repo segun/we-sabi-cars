@@ -6,7 +6,22 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import sqlite3
+import time
 from typing import Any
+
+
+def queued_update(update: dict[str, Any]) -> dict[str, Any]:
+    """Stamp newly enqueued work without changing the caller's update."""
+    return {**update, "_enqueued_at": time.time()}
+
+
+def elapsed_since_enqueue_ms(update: dict[str, Any]) -> int | None:
+    """Return elapsed wall time, or None for old work or inconsistent clocks."""
+    value = update.get("_enqueued_at")
+    current = time.time()
+    if type(value) not in (int, float) or not 0 <= value <= current:
+        return None
+    return round((current - value) * 1000)
 
 
 @dataclass(frozen=True)
@@ -64,7 +79,7 @@ class Inbox:
                 conversation = f"{chat.get('id')}:{sender.get('id')}"
                 self.db.execute(
                     "INSERT OR IGNORE INTO telegram_inbox(update_id, conversation, payload, state) VALUES (?, ?, ?, 'pending')",
-                    (update_id, conversation, json.dumps(update, ensure_ascii=False)),
+                    (update_id, conversation, json.dumps(queued_update(update), ensure_ascii=False)),
                 )
                 offset = max(offset, update_id + 1)
             self.db.execute(

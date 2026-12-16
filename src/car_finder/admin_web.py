@@ -26,11 +26,14 @@ from car_finder.app_logging import LEVELS, LogStore, configure_logging, error_de
 from car_finder.analytics import Analytics
 from car_finder.config import AgentModels, Settings, website_public_origin
 from car_finder.database import Database
+from car_finder.login_attempts import LoginAttempts, LoginDenied, remaining_warning
 from car_finder.management import Management
 from car_finder.marketing import Marketing
 from car_finder.marketing_exports import configuration_status
 from car_finder.model_settings import AgentModelStore
 from car_finder.plans import PLANS
+from car_finder.search_blacklist import SearchBlacklist
+from car_finder.schedules import Schedules
 from car_finder.telegram import TelegramClient, TelegramError
 from car_finder.website_store import WebsiteStore
 
@@ -52,11 +55,12 @@ def send_telegram(token: str, chat_id: int, text: str) -> None:
 class AdminApplication:
     def __init__(self, database: Database, username: str, password: str, telegram_token: str = "",
                  *, timezone_name: str = "Africa/Lagos", secure_cookie: bool = False, sender=send_telegram,
-                 payment_ngn_bank: str = "", payment_usd_bank: str = "", agent_models: AgentModels | None = None,
+                 agent_models: AgentModels | None = None,
                  website_public_url: str = "https://nextline.chat"):
         if not username or len(username) > 64 or len(password) < 12:
             raise ValueError("Set ADMIN_USERNAME and an ADMIN_PASSWORD of at least 12 characters")
         self.username = username
+        self.login_attempts = LoginAttempts(database, "admin")
         self.logs = LogStore(database)
         self._password = sha256(password.encode("utf-8")).digest()
         self.token = telegram_token
@@ -68,27 +72,36 @@ class AdminApplication:
         self.analytics = Analytics(database)
         self.marketing = Marketing(database, timezone_name)
         self.model_store = AgentModelStore(database)
+        self.search_blacklist = SearchBlacklist(database)
+        self.schedules = Schedules(database, timezone_name)
         self.agent_models = agent_models or AgentModels()
         self.management = Management(database)
-        self.management.seed_bank_details(payment_ngn_bank, payment_usd_bank)
-        self.management.seed_usd_prices()
         self.sessions: dict[str, tuple[str, float]] = {}
         self.attempts: dict[str, list[float]] = {}
         self.lock = threading.Lock()
 
-    def login(self, username: str, password: str, address: str) -> tuple[str, str] | None:
+    def login(self, username: str, password: str, address: str) -> tuple[str, str]:
         now = time.monotonic()
         with self.lock:
             attempts = [at for at in self.attempts.get(address, []) if now - at < 300]
             self.attempts[address] = attempts
             if len(attempts) >= 8:
-                return None
-            valid = (hmac.compare_digest(sha256(username.encode("utf-8")).digest(),
-                                         sha256(self.username.encode("utf-8")).digest()) and
-                     hmac.compare_digest(sha256(password.encode("utf-8")).digest(), self._password))
-            if not valid:
+                raise LoginDenied("Too many attempts from this address. Try again later.", HTTPStatus.TOO_MANY_REQUESTS)
+            invalid = "Incorrect username or password."
+            if not hmac.compare_digest(sha256(username.encode("utf-8")).digest(),
+                                       sha256(self.username.encode("utf-8")).digest()):
                 attempts.append(now)
-                return None
+                raise LoginDenied(f"{invalid} {remaining_warning(1)}", HTTPStatus.UNAUTHORIZED)
+            error = None
+            with self.login_attempts.db.transaction(write=True) as q:
+                failures = self.login_attempts.check(q, username)
+                if hmac.compare_digest(sha256(password.encode("utf-8")).digest(), self._password):
+                    self.login_attempts.reset(q, username, failures)
+                else:
+                    error = self.login_attempts.failure(q, username, failures, invalid, HTTPStatus.UNAUTHORIZED)
+            if error:
+                attempts.append(now)
+                raise error
             self.attempts.pop(address, None)
             self.sessions = {key: val for key, val in self.sessions.items() if val[1] > now}
             token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -103,23 +116,22 @@ class AdminApplication:
             if entry[1] <= time.monotonic():
                 self.sessions.pop(token, None)
                 return None
+            with self.login_attempts.db.transaction() as q:
+                locked = q.execute("SELECT locked FROM login_attempts WHERE kind='admin' AND identifier=?",
+                                   (self.username,)).fetchone()
+            if locked and locked["locked"]:
+                self.sessions.pop(token, None)
+                return None
             return entry[0]
 
     def logout(self, token: str) -> None:
         with self.lock:
             self.sessions.pop(token, None)
 
-    def payment_settings(self) -> dict:
-        return {
-            "payment_settings": self.management.payment_configuration(),
-            "star_prices": {code: plan.price_stars for code, plan in PLANS.items() if plan.price_stars},
-            "ngn_prices": {code: plan.price_ngn for code, plan in PLANS.items() if plan.price_ngn},
-        }
-
-    def grant(self, user_id: int, code: str) -> None:
+    def grant(self, user_id: int, code: str) -> dict:
         if code not in PLANS:
             raise ValueError("Choose a valid plan")
-        self.accounts.set_plan(user_id, code, None, source=f"web admin: {self.username}", extend_by_plan=True)
+        return self.accounts.set_plan(user_id, code, None, source=f"web admin: {self.username}", extend_by_plan=True)
 
     def send_message(self, user_id: int, message: str) -> None:
         message_id, chat_id = self.management.outbound_message(user_id, message)
@@ -135,51 +147,6 @@ class AdminApplication:
             self.management.finish_outbound(message_id, success=False, error=code)
             raise ValueError(f"{'Website chat' if channel == 'website' else 'Telegram'} could not deliver the message. Check the user's chat and try again.") from None
         self.management.finish_outbound(message_id, success=True)
-
-    def review_payment(self, reference: str, *, approve: bool) -> bool:
-        """Commit the review, then report whether the customer notification was sent."""
-        review = self.management.review_payment(reference, self.username, approve=approve)
-        try:
-            plan = PLANS.get(review["plan_code"])
-            plan_name = plan.name if plan else review["plan_code"]
-            if approve:
-                expiry = datetime.fromisoformat(review["expires_at"]).astimezone(self.accounts.timezone)
-                renewal = ""
-                if (review.get("starts_at") and review.get("reviewed_at") and
-                        datetime.fromisoformat(review["starts_at"]) > datetime.fromisoformat(review["reviewed_at"])):
-                    start = datetime.fromisoformat(review["starts_at"]).astimezone(self.accounts.timezone)
-                    renewal = f"Your renewed VIN allowance starts {start.strftime('%d %b %Y at %H:%M %Z')}.\n"
-                message = (f"Your payment for {plan_name} has been verified.\n"
-                           f"Reference: {review['reference']}\n"
-                           f"Your {plan_name} plan is active until {expiry.strftime('%d %b %Y at %H:%M %Z')}.\n"
-                           f"{renewal}"
-                           "Use /profile to check your plan.")
-            else:
-                message = (f"Your payment report for {plan_name} was rejected.\n"
-                           f"Reference: {review['reference']}\n"
-                           "No new plan was activated. If you have already paid or need help, "
-                           "send /paysupport followed by your payment reference.")
-        except Exception as exc:
-            # The review is already committed; never suggest that it failed or log a bot token.
-            logging.getLogger(__name__).warning("Payment notification could not be confirmed (%s)", type(exc).__name__)
-            return False
-        try:
-            recipients = [review["user_id"]]
-            if self.accounts.channel(review["user_id"]) == "website":
-                telegram_id = self.accounts.linked_account(review["user_id"])
-                if telegram_id is not None:
-                    recipients.append(telegram_id)
-        except Exception as exc:
-            logging.getLogger(__name__).warning("Payment notification could not be confirmed (%s)", type(exc).__name__)
-            return False
-        delivered = True
-        for user_id in recipients:
-            try:
-                self.send_message(user_id, message)
-            except Exception as exc:
-                logging.getLogger(__name__).warning("Payment notification could not be confirmed (%s)", type(exc).__name__)
-                delivered = False
-        return delivered
 
 
 class AdminServer(ThreadingHTTPServer):
@@ -199,12 +166,12 @@ class AdminHandler(BaseHTTPRequestHandler):
         # URLs and user-provided content never go into the access log.
         pass
 
-    def _reply(self, status: int, body: bytes, kind: str = "application/json; charset=utf-8", cookie: str = "") -> None:
+    def _reply(self, status: int, body: bytes, kind: str = "application/json; charset=utf-8", cookie: str = "",
+               retry_after: int | None = None) -> None:
         path = urlsplit(self.path).path
         if path.startswith("/api/") and path not in {"/api/logs", "/api/log-settings", "/api/session"}:
             allowed = {"/api/login", "/api/logout", "/api/data", "/api/usage", "/api/grant", "/api/block",
-                       "/api/messages/send", "/api/messages/read", "/api/customer/name", "/api/payment-settings",
-                       "/api/payments/review", "/api/payments/stars-reviewed", "/api/model-settings"}
+                       "/api/messages/send", "/api/messages/read", "/api/customer/name", "/api/model-settings", "/api/search-settings"}
             logging.getLogger(__name__).debug("Admin request completed", extra={"details": {
                 "method": self.command, "route": path if path in allowed else "other", "status": int(status)}})
         self.send_response(status)
@@ -217,11 +184,13 @@ class AdminHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
         if cookie:
             self.send_header("Set-Cookie", cookie)
+        if retry_after is not None:
+            self.send_header("Retry-After", str(retry_after))
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, status: int, value: dict, cookie: str = "") -> None:
-        self._reply(status, json.dumps(value, ensure_ascii=False).encode("utf-8"), cookie=cookie)
+    def _json(self, status: int, value: dict, cookie: str = "", *, retry_after: int | None = None) -> None:
+        self._reply(status, json.dumps(value, ensure_ascii=False).encode("utf-8"), cookie=cookie, retry_after=retry_after)
 
     def _token(self) -> str:
         try:
@@ -279,15 +248,14 @@ class AdminHandler(BaseHTTPRequestHandler):
             data.update({"payments": app.management.payments(), "messages": app.management.messages(),
                          "search_usage": app.analytics.tracking.breakdown(),
                          "agent_usage": app.analytics.agent_breakdown()})
-            data.update(app.payment_settings())
             self._json(HTTPStatus.OK, data)
-            return
-        if path == "/api/payment-settings":
-            self._json(HTTPStatus.OK, self.server.application.payment_settings())
             return
         if path == "/api/model-settings":
             app = self.server.application
             self._json(HTTPStatus.OK, app.model_store.describe(app.agent_models))
+            return
+        if path == "/api/search-settings":
+            self._json(HTTPStatus.OK, {"blocked_sites": self.server.application.search_blacklist.sites()})
             return
         if path == "/api/marketing/report":
             try:
@@ -316,12 +284,18 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
         if path == "/api/usage":
-            values = parse_qs(parsed_url.query).get("user_id", [])
-            if (len(values) != 1 or not values[0].isdigit() or len(values[0]) > 19
-                    or int(values[0]) > 9223372036854775807):
+            values = parse_qs(parsed_url.query, keep_blank_values=True).get("user_id", [])
+            raw_id = values[0] if len(values) == 1 else ""
+            digits = raw_id.removeprefix("-")
+            # Telegram user IDs are positive; website-only customer IDs are negative.
+            if not digits.isascii() or not digits.isdigit() or len(digits) > 19:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": "Choose a valid user"})
                 return
-            self._json(HTTPStatus.OK, {"search_usage": self.server.application.analytics.tracking.breakdown(int(values[0]))})
+            user_id = int(raw_id)
+            if not -(2**63) <= user_id < 2**63:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": "Choose a valid user"})
+                return
+            self._json(HTTPStatus.OK, {"search_usage": self.server.application.analytics.tracking.breakdown(user_id)})
             return
         self._json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
@@ -334,11 +308,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 username, password = body.get("username"), body.get("password")
                 if not isinstance(username, str) or not isinstance(password, str) or len(username) > 500 or len(password) > 500:
                     raise ValueError("Invalid credentials")
-                login = app.login(username, password, self.client_address[0])
-                if not login:
-                    self._json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid credentials or too many attempts. Try again later."})
-                    return
-                token, csrf = login
+                token, csrf = app.login(username, password, self.client_address[0])
                 self._json(HTTPStatus.OK, {"csrf": csrf}, self._cookie(token, 8 * 60 * 60))
                 return
             token = self._token()
@@ -365,30 +335,24 @@ class AdminHandler(BaseHTTPRequestHandler):
                     "actor": app.username, "models": body["models"]}})
                 self._json(HTTPStatus.OK, {"ok": True, **app.model_store.describe(app.agent_models)})
                 return
+            if path == "/api/search-settings":
+                sites = app.search_blacklist.save(body.get("blocked_sites"))
+                logging.getLogger(__name__).info("Search site blacklist changed", extra={"details": {
+                    "actor": app.username, "blocked_sites": sites}})
+                self._json(HTTPStatus.OK, {"ok": True, "blocked_sites": sites})
+                return
             if path == "/api/marketing/spend":
                 app.marketing.save_spend(body)
                 self._json(HTTPStatus.OK, {"ok": True})
                 return
-            if path == "/api/payment-settings":
-                app.management.save_payment_configuration(body)
-            elif path == "/api/payments/review":
-                reference, approve = body.get("reference"), body.get("approve")
-                if not isinstance(reference, str) or type(approve) is not bool:
-                    raise ValueError("Invalid payment review")
-                notification_sent = app.review_payment(reference, approve=approve)
-                self._json(HTTPStatus.OK, {"ok": True, "notification_sent": notification_sent})
-                return
-            elif path == "/api/payments/stars-reviewed":
-                reference = body.get("reference")
-                if not isinstance(reference, str) or not 1 <= len(reference) <= 255:
-                    raise ValueError("Invalid payment reference")
-                app.management.stars.acknowledge_issue(reference, app.username)
-            elif path in {"/api/grant", "/api/block", "/api/messages/send", "/api/messages/read", "/api/customer/name"}:
+            if path in {"/api/grant", "/api/block", "/api/messages/send", "/api/messages/read", "/api/customer/name"}:
                 if type(body.get("user_id")) is not int:
                     raise ValueError("Choose a valid user")
                 user_id = body["user_id"]
                 if path == "/api/grant":
-                    app.grant(user_id, body.get("plan", ""))
+                    result = app.grant(user_id, body.get("plan", ""))
+                    self._json(HTTPStatus.OK, {"ok": True, **result})
+                    return
                 elif path == "/api/customer/name":
                     if not isinstance(body.get("name"), str):
                         raise ValueError("Enter the customer's name")
@@ -407,6 +371,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
                 return
             self._json(HTTPStatus.OK, {"ok": True})
+        except LoginDenied as exc:
+            self._json(exc.status, {"error": str(exc)}, retry_after=exc.retry_after)
         except ValueError as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except Exception as exc:
@@ -433,7 +399,6 @@ def main() -> int:
                                env.get("ADMIN_USERNAME", ""), env.get("ADMIN_PASSWORD", ""),
                                os.environ.get("TELEGRAM_BOT_TOKEN", ""), timezone_name=settings.timezone,
                                secure_cookie=env.get("ADMIN_COOKIE_SECURE", "").lower() in {"1", "true", "yes"},
-                               payment_ngn_bank=settings.payment_ngn_bank, payment_usd_bank=settings.payment_usd_bank,
                                agent_models=settings.agent_models, website_public_url=settings.website_public_url)
         server = AdminServer((env.get("ADMIN_HOST", "127.0.0.1"), int(env.get("ADMIN_PORT", "8080"))), app)
     except (ValueError, OSError) as exc:

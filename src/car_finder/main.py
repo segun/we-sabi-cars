@@ -1,4 +1,4 @@
-"""Run the Telegram bot using long polling."""
+"""Run the shared chat worker and optional Telegram poller."""
 
 import asyncio
 import logging
@@ -53,11 +53,10 @@ async def _serve_with_database(settings: Settings, database: Database) -> None:
     analytics = Analytics(database)
     schedules = Schedules(database, settings.timezone, require_verified_email=True)
     management = Management(database)
-    management.seed_bank_details(settings.payment_ngn_bank, settings.payment_usd_bank)
-    management.seed_usd_prices()
-    agent = CarFinderAgent(str(settings.database_path), settings.model, settings.max_agent_turns, database,
+    agent = CarFinderAgent(str(settings.database_path), settings.model, database=database,
                            models=settings.agent_models, model_store=AgentModelStore(database))
-    vin_checker = (GoodCarClient(database, settings.goodcar_api_key) if settings.goodcar_api_key else
+    vin_checker = (GoodCarClient(database, settings.goodcar_api_key,
+                                 website_public_url=settings.website_public_url) if settings.goodcar_api_key else
                    VinAuditClient(database, settings.vinaudit_api_key, settings.vinaudit_username,
                                   settings.vinaudit_password, test_mode=settings.vinaudit_test_mode,
                                   reuse_days=settings.vin_report_reuse_days) if settings.vinaudit_api_key else None)
@@ -66,8 +65,12 @@ async def _serve_with_database(settings: Settings, database: Database) -> None:
                                   website_public_url=settings.website_public_url)
     marketing_task = asyncio.create_task(MarketingExporter(database, settings.website_public_url).run())
     try:
-        logging.getLogger(__name__).info("Car Finder is listening for Telegram messages")
-        await run_bot(inbox, service, bot, settings.workers, schedules, website_store)
+        if settings.telegram_polling_enabled:
+            logging.getLogger(__name__).info("Car Finder is listening for Telegram messages")
+        else:
+            logging.getLogger(__name__).info("Car Finder is running chat workers with Telegram polling disabled")
+        await run_bot(inbox, service, bot, settings.workers, schedules, website_store,
+                      poll_telegram=settings.telegram_polling_enabled)
     finally:
         marketing_task.cancel()
         await asyncio.gather(marketing_task, return_exceptions=True)

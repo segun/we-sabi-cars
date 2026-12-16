@@ -23,13 +23,11 @@ def website_public_origin(value: str) -> str:
 
 @dataclass(frozen=True)
 class AgentModels:
-    """Models for the six roles; each can be configured independently."""
+    """Models for each independently configurable agent role."""
 
     criteria: str = "gpt-6-luna"
     conversation: str = "gpt-6-luna"
     search: str = "gpt-6.1-terra"
-    photo_search: str = "gpt-6.1-terra"
-    location: str = "gpt-6.1-terra"
     schedule: str = "gpt-6-luna"
 
     @classmethod
@@ -44,7 +42,7 @@ class AgentModels:
         if legacy is not None and legacy.strip() == "gpt-6.2-astra":
             legacy = None
         values = {}
-        for role in ("criteria", "conversation", "search", "photo_search", "location", "schedule"):
+        for role in ("criteria", "conversation", "search", "schedule"):
             key = f"OPENAI_{role.upper()}_MODEL"
             value = env.get(key, legacy if legacy is not None else getattr(defaults, role)).strip()
             if not value:
@@ -65,9 +63,6 @@ class Settings:
     agent_models: AgentModels = field(default_factory=AgentModels)
     allowed_user_ids: frozenset[int] = frozenset()
     workers: int = 3
-    max_agent_turns: int = 8
-    payment_ngn_bank: str = field(default="", repr=False)
-    payment_usd_bank: str = field(default="", repr=False)
     website_public_url: str = "https://nextline.chat"
     goodcar_api_key: str = field(default="", repr=False)
     vinaudit_api_key: str = field(default="", repr=False)
@@ -75,20 +70,23 @@ class Settings:
     vinaudit_password: str = field(default="", repr=False)
     vinaudit_test_mode: bool = False
     vin_report_reuse_days: int = 30
+    telegram_polling_enabled: bool = True
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> "Settings":
         missing = [name for name in ("TELEGRAM_BOT_TOKEN", "OPENAI_API_KEY") if not env.get(name, "").strip()]
         if missing:
             raise ValueError("Missing required settings: " + ", ".join(missing))
+        polling = env.get("TELEGRAM_POLLING_ENABLED", "true").strip().lower()
+        if polling not in {"true", "false"}:
+            raise ValueError("TELEGRAM_POLLING_ENABLED must be true or false")
         try:
             allowed = frozenset(int(value.strip()) for value in env.get("TELEGRAM_ALLOWED_USER_IDS", "").split(",") if value.strip())
             workers = int(env.get("CAR_FINDER_WORKERS", "3"))
-            turns = int(env.get("CAR_FINDER_MAX_AGENT_TURNS", "8"))
         except ValueError as exc:
-            raise ValueError("Worker count, turn limit and allowed user IDs must be integers") from exc
-        if not 1 <= workers <= 20 or not 1 <= turns <= 30:
-            raise ValueError("Workers must be 1–20 and agent turns must be 1–30")
+            raise ValueError("Worker count and allowed user IDs must be integers") from exc
+        if not 1 <= workers <= 20:
+            raise ValueError("Workers must be 1–20")
         agent_models = AgentModels.from_env(env)
         database_path = env.get("CAR_FINDER_DB", "var/car-finder.sqlite3").strip()
         database_url = env.get("DATABASE_URL", "").strip() or None
@@ -123,6 +121,7 @@ class Settings:
             raise ValueError("VIN_REPORT_REUSE_DAYS must be between 1 and 89")
         return cls(
             telegram_token=env["TELEGRAM_BOT_TOKEN"].strip(),
+            telegram_polling_enabled=polling == "true",
             openai_api_key=env["OPENAI_API_KEY"].strip(),
             database_path=Path(database_path).expanduser(),
             database_url=database_url,
@@ -132,9 +131,6 @@ class Settings:
             agent_models=agent_models,
             allowed_user_ids=allowed,
             workers=workers,
-            max_agent_turns=turns,
-            payment_ngn_bank=env.get("PAYMENT_NGN_BANK", "").strip(),
-            payment_usd_bank=env.get("PAYMENT_USD_BANK", "").strip(),
             website_public_url=website_public_origin(env.get("WEBSITE_PUBLIC_URL", "https://nextline.chat")),
             goodcar_api_key=env.get("GOODCAR_API_KEY", "").strip(),
             vinaudit_api_key=vinaudit_key,

@@ -1,3 +1,4 @@
+from payment_fixtures import Provider, seed_legacy
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
@@ -41,7 +42,7 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(self.accounts.used_today(123, now), 0)
         self.accounts.set_plan(123, "tier2_monthly", now + timedelta(days=30))
         self.assertTrue(self.accounts.get(123).plan.scheduled_searches)
-        self.accounts.set_plan(123, "tier3_monthly", now - timedelta(seconds=1))
+        self.accounts.set_plan(123, "free", None)
         self.assertEqual(self.accounts.get(123).plan.code, "free")
 
     def test_concurrent_free_requests_cannot_exceed_one_reserved_slot(self):
@@ -50,20 +51,16 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(sum(allowed), 1)
 
     def test_price_and_capabilities_are_correct(self):
-        self.assertEqual([PLANS[c].price_ngn for c in ("tier1_weekly", "tier1_monthly", "tier2_monthly", "tier3_monthly")],
-                         [25_000, 75_000, 250_000, 750_000])
-        self.assertEqual([PLANS[c].price_stars for c in ("tier1_weekly", "tier1_monthly", "tier2_monthly", "tier3_monthly")],
-                         [1_000, 3_000, 10_000, 30_000])
         self.assertEqual([PLANS[c].price_usd for c in ("tier1_weekly", "tier1_monthly", "tier2_monthly", "tier3_monthly")],
-                         [Decimal("20"), Decimal("60"), Decimal("200"), Decimal("600")])
-        self.assertTrue(PLANS["tier3_monthly"].listing_photos)
+                         [Decimal("5"), Decimal("15"), Decimal("30"), Decimal("100")])
+        self.assertTrue(PLANS["tier3_monthly"].scheduled_searches)
         self.assertTrue(all(plan.listings_per_result == 5 for plan in PLANS.values()))
         january = datetime(2027, 1, 31, 10, 0, tzinfo=timezone.utc)
         self.assertEqual(plan_expiry(PLANS["tier2_monthly"], january).day, 28)
 
     def test_search_and_vin_limits_for_each_plan(self):
-        plans = (("free", 1, 0), ("tier1_weekly", 5, 7), ("tier1_monthly", 5, 30),
-                 ("tier2_monthly", 10, 150), ("tier3_monthly", None, None))
+        plans = (("free", 1, 0), ("tier1_weekly", 5, 0), ("tier1_monthly", 5, 0),
+                 ("tier2_monthly", 10, 0), ("tier3_monthly", None, 0))
         for index, (code, search_limit, vin_limit) in enumerate(plans):
             user = 200 + index
             self.accounts.get_or_create(user, user)
@@ -78,7 +75,7 @@ class AccountTests(unittest.TestCase):
                     self.assertEqual(allowed, vin_limit is None or i < vin_limit)
 
     def test_vin_reservation_is_atomic_and_does_not_reset_at_midnight(self):
-        self.accounts.set_plan(123, "tier1_weekly", datetime.now(timezone.utc) + timedelta(days=7))
+        seed_legacy(self.accounts, 123, "tier1_weekly", datetime.now(timezone.utc) + timedelta(days=7))
         now = datetime.now(timezone.utc)
         next_day = (now.astimezone(self.accounts.timezone).replace(hour=0, minute=0, second=0, microsecond=0)
                     + timedelta(days=1)).astimezone(timezone.utc)
@@ -90,11 +87,11 @@ class AccountTests(unittest.TestCase):
 
     def test_early_renewal_preserves_current_allowance_and_resets_at_the_boundary(self):
         expiry = datetime.now(timezone.utc) + timedelta(days=7)
-        self.accounts.set_plan(123, "tier1_weekly", expiry)
+        seed_legacy(self.accounts, 123, "tier1_weekly", expiry)
         for i in range(3):
             self.assertTrue(self.accounts.reserve_vin(123, f"old-vin-{i}"))
             self.accounts.finish_vin(f"old-vin-{i}", delivered=True)
-        self.accounts.set_plan(123, "tier1_weekly", expiry + timedelta(days=7))
+        seed_legacy(self.accounts, 123, "tier1_weekly", expiry + timedelta(days=7))
         self.assertEqual(self.accounts.vin_used_in_allowance(123), 3)
         for i in range(4):
             self.assertTrue(self.accounts.reserve_vin(123, f"rest-of-old-{i}"))
@@ -110,25 +107,25 @@ class AccountTests(unittest.TestCase):
         first_end = datetime(2027, 1, 31, 10, 0, tzinfo=timezone.utc)
         second_end = plan_expiry(PLANS["tier1_monthly"], first_end)
         third_end = plan_expiry(PLANS["tier1_monthly"], second_end)
-        self.accounts.set_plan(123, "tier1_monthly", first_end)
+        seed_legacy(self.accounts, 123, "tier1_monthly", first_end)
         before = first_end - timedelta(days=1)
         for number in range(2):
             self.assertTrue(self.accounts.reserve_vin(123, f"first-{number}", before))
-        self.accounts.set_plan(123, "tier1_monthly", second_end)
-        self.accounts.set_plan(123, "tier1_monthly", third_end)
+        seed_legacy(self.accounts, 123, "tier1_monthly", second_end)
+        seed_legacy(self.accounts, 123, "tier1_monthly", third_end)
         self.assertEqual(self.accounts.vin_allowance_status(123, before), (2, first_end))
         self.assertEqual(self.accounts.vin_allowance_status(123, first_end), (0, second_end))
         self.assertTrue(self.accounts.reserve_vin(123, "second", first_end))
         self.assertEqual(self.accounts.vin_allowance_status(123, second_end - timedelta(microseconds=1)), (1, second_end))
         self.assertEqual(self.accounts.vin_allowance_status(123, second_end), (0, third_end))
-        self.assertEqual(self.accounts.get(123).plan_expires_at, third_end)
+        self.assertEqual(self.accounts.upcoming_periods(123)[-1]["ends_at"], third_end)
 
     def test_unused_checks_expire_when_renewed_period_begins(self):
         expiry = datetime.now(timezone.utc) + timedelta(days=5)
-        self.accounts.set_plan(123, "tier1_weekly", expiry)
+        seed_legacy(self.accounts, 123, "tier1_weekly", expiry)
         for number in range(3):
             self.assertTrue(self.accounts.reserve_vin(123, f"unused-old-{number}"))
-        self.accounts.set_plan(123, "tier1_weekly", expiry + timedelta(days=7))
+        seed_legacy(self.accounts, 123, "tier1_weekly", expiry + timedelta(days=7))
         self.assertEqual(self.accounts.vin_used_in_allowance(123), 3)
         for number in range(7):
             self.assertTrue(self.accounts.reserve_vin(123, f"fresh-{number}", expiry))
@@ -136,8 +133,8 @@ class AccountTests(unittest.TestCase):
 
     def test_vin_period_boundary_counts_checks_with_and_without_fractional_seconds(self):
         expiry = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=2)
-        self.accounts.set_plan(123, "tier1_weekly", expiry)
-        self.accounts.set_plan(123, "tier1_weekly", expiry + timedelta(days=7))
+        seed_legacy(self.accounts, 123, "tier1_weekly", expiry)
+        seed_legacy(self.accounts, 123, "tier1_weekly", expiry + timedelta(days=7))
         for number in range(7):
             instant = expiry + timedelta(microseconds=number)
             self.assertTrue(self.accounts.reserve_vin(123, f"boundary-{number}", instant))
@@ -152,17 +149,17 @@ class AccountTests(unittest.TestCase):
             list(pool.map(lambda _: self.accounts.set_plan(123, "tier1_monthly", None, extend_by_plan=True), range(2)))
         second_end = plan_expiry(PLANS["tier1_monthly"], expiry)
         third_end = plan_expiry(PLANS["tier1_monthly"], second_end)
-        self.assertEqual(self.accounts.get(123).plan_expires_at, third_end)
+        self.assertEqual(self.accounts.upcoming_periods(123)[-1]["ends_at"], third_end)
         self.assertEqual(self.accounts.vin_allowance_status(123)[1], expiry)
         self.assertEqual(self.accounts.vin_allowance_status(123, expiry)[1], second_end)
         self.assertEqual(self.accounts.vin_allowance_status(123, second_end)[1], third_end)
 
     def test_switching_plans_resets_vin_allowance(self):
         expiry = datetime.now(timezone.utc) + timedelta(days=6)
-        self.accounts.set_plan(123, "tier1_weekly", expiry)
+        seed_legacy(self.accounts, 123, "tier1_weekly", expiry)
         self.assertTrue(self.accounts.reserve_vin(123, "weekly-vin"))
-        self.accounts.set_plan(123, "tier1_weekly", expiry + timedelta(days=7))
-        self.accounts.set_plan(123, "tier1_monthly", expiry + timedelta(days=24))
+        seed_legacy(self.accounts, 123, "tier1_weekly", expiry + timedelta(days=7))
+        seed_legacy(self.accounts, 123, "tier1_monthly", expiry + timedelta(days=24))
         self.assertEqual(self.accounts.vin_used_in_allowance(123), 0)
         for i in range(30):
             self.assertTrue(self.accounts.reserve_vin(123, f"monthly-vin-{i}"))
@@ -170,35 +167,34 @@ class AccountTests(unittest.TestCase):
 
     def test_existing_plan_without_payment_history_counts_usage_in_inferred_period(self):
         expiry = datetime.now(timezone.utc) + timedelta(days=2)
-        self.accounts.set_plan(123, "tier1_weekly", expiry)
+        seed_legacy(self.accounts, 123, "tier1_weekly", expiry)
         with self.database.transaction(write=True) as q:
             q.execute("DELETE FROM subscription_changes WHERE user_id=?", (123,))
         self.assertTrue(self.accounts.reserve_vin(123, "legacy-vin"))
         self.accounts.finish_vin("legacy-vin", delivered=True)
         self.assertEqual(self.accounts.vin_used_in_allowance(123), 1)
-        self.accounts.set_plan(123, "tier1_weekly", expiry + timedelta(days=7))
+        seed_legacy(self.accounts, 123, "tier1_weekly", expiry + timedelta(days=7))
         self.assertEqual(self.accounts.vin_allowance_status(123), (1, expiry))
         self.assertEqual(self.accounts.vin_allowance_status(123, expiry), (0, expiry + timedelta(days=7)))
 
     def test_legacy_renewal_history_without_starts_retains_period_boundaries(self):
         expiry = datetime.now(timezone.utc) + timedelta(days=2)
-        self.accounts.set_plan(123, "tier1_weekly", expiry)
+        seed_legacy(self.accounts, 123, "tier1_weekly", expiry)
         self.assertTrue(self.accounts.reserve_vin(123, "legacy-used"))
-        self.accounts.set_plan(123, "tier1_weekly", expiry + timedelta(days=7))
-        self.accounts.set_plan(123, "tier1_weekly", expiry + timedelta(days=14))
+        seed_legacy(self.accounts, 123, "tier1_weekly", expiry + timedelta(days=7))
+        seed_legacy(self.accounts, 123, "tier1_weekly", expiry + timedelta(days=14))
         with self.database.transaction(write=True) as q:
             q.execute("DELETE FROM subscription_period_starts")
         self.assertEqual(self.accounts.vin_allowance_status(123), (1, expiry))
         self.assertEqual(self.accounts.vin_allowance_status(123, expiry), (0, expiry + timedelta(days=7)))
         self.assertEqual(self.accounts.vin_allowance_status(123, expiry + timedelta(days=7)), (0, expiry + timedelta(days=14)))
 
-    def test_unlimited_plan_usage_is_still_counted_after_downgrade(self):
-        self.accounts.set_plan(123, "tier3_monthly", datetime.now(timezone.utc) + timedelta(days=1))
+    def test_legacy_tier3_only_allows_unlimited_searches_and_counts_usage_after_downgrade(self):
+        seed_legacy(self.accounts, 123, "tier3_monthly", datetime.now(timezone.utc) + timedelta(days=1))
         for number in range(2):
             self.assertTrue(self.accounts.reserve_result(123, f"tier3-result-{number}"))
             self.accounts.finish_result(f"tier3-result-{number}", delivered=True)
-            self.assertTrue(self.accounts.reserve_vin(123, f"tier3-vin-{number}"))
-            self.accounts.finish_vin(f"tier3-vin-{number}", delivered=True)
+            self.assertFalse(self.accounts.reserve_vin(123, f"tier3-vin-{number}"))
         self.accounts.set_plan(123, "free", None)
         self.assertFalse(self.accounts.reserve_result(123, "after-downgrade-search"))
         self.assertFalse(self.accounts.reserve_vin(123, "after-downgrade-vin"))
@@ -226,7 +222,7 @@ class AccountTests(unittest.TestCase):
         inbox = Inbox(Path(self.tmp.name) / "test.db")
         self.addCleanup(inbox.close)
         now = datetime(2026, 11, 19, 8, 0, tzinfo=timezone.utc)
-        self.accounts.set_plan(123, "tier2_monthly", now + timedelta(days=1))
+        seed_legacy(self.accounts, 123, "tier2_monthly", now + timedelta(days=1))
         schedules = Schedules(self.database)
         schedule_id = schedules.add(123, 123, "08:30", "Find a Toyota Camry in Lagos", now=now - timedelta(days=1))
         self.assertEqual(schedules.enqueue_due(now), 1)  # 09:00 Lagos
@@ -240,7 +236,7 @@ class AccountTests(unittest.TestCase):
         inbox = Inbox(Path(self.tmp.name) / "test.db")
         self.addCleanup(inbox.close)
         due = datetime(2026, 11, 19, 7, 0, tzinfo=timezone.utc)
-        self.accounts.set_plan(123, "tier2_monthly", due + timedelta(days=1))
+        seed_legacy(self.accounts, 123, "tier2_monthly", due + timedelta(days=1))
         schedules = Schedules(self.database)
         schedule_id = schedules.add(123, 123, "07:00", "Find a Toyota Camry in Lagos",
                                     timezone_name="Europe/London", now=due - timedelta(days=1))

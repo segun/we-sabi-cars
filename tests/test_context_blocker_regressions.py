@@ -33,11 +33,11 @@ class ScopeAgent:
         self.schedule_calls = []
         self.schedule_answers = list(schedule_answers)
 
-    async def run(self, chat_id, user_id, text, *, photos=False, session_key=None):
+    async def run(self, chat_id, user_id, text, *, session_key=None):
         self.calls.append(text)
         if text == "Explain quantum computing":
-            return AgentReply(OUT_OF_SCOPE, "message", 0, [], RunUsage())
-        return AgentReply("Which location should I search?", "clarification", 0, [], RunUsage())
+            return AgentReply(OUT_OF_SCOPE, "message", 0, RunUsage())
+        return AgentReply("Which location should I search?", "clarification", 0, RunUsage())
 
     async def interpret_schedule(self, chat_id, user_id, text):
         self.schedule_calls.append(text)

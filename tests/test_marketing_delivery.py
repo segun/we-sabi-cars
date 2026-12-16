@@ -16,10 +16,10 @@ from car_finder.telegram import TelegramError
 
 class Finder:
     model = "test"
-    async def run(self, chat, user, text, *, photos=False, session_key=None):
+    async def run(self, chat, user, text, *, session_key=None):
         listing = {"url":"https://example.com/car/1"}
         return AgentReply("A match: https://example.com/car/1\n" + "x" * 5000,
-                          "results", 1, [], RunUsage(), [listing])
+                          "results", 1, RunUsage(), [listing])
 
 
 class Bot:

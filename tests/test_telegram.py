@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -39,9 +40,9 @@ class FakeFinder:
 class FakeProductFinder(FakeFinder):
     model = "gpt-6.2-astra"
 
-    async def run(self, chat, user, text, *, photos=False, session_key=None):
+    async def run(self, chat, user, text, *, session_key=None, before_search=None):
         self.calls.append((chat, user, text))
-        return AgentReply("Found 5 listings", "results", 5, [], RunUsage())
+        return AgentReply("Found 5 listings", "results", 5, RunUsage())
 
 
 class FakeBot:
@@ -62,11 +63,11 @@ class FakeBot:
 class TelegramTests(unittest.IsolatedAsyncioTestCase):
     async def test_location_followup_reaches_agent_after_clarification(self):
         class LocationFinder(FakeProductFinder):
-            async def run(self, chat, user, text, *, photos=False, session_key=None):
+            async def run(self, chat, user, text, *, session_key=None, before_search=None):
                 self.calls.append((chat, user, text))
                 if len(self.calls) == 1:
-                    return AgentReply("What city and country should I search in?", "clarification", 0, [], RunUsage())
-                return AgentReply("Searching for your Toyota in Lagos, Nigeria.", "message", 0, [], RunUsage())
+                    return AgentReply("What city and country should I search in?", "clarification", 0, RunUsage())
+                return AgentReply("Searching for your Toyota in Lagos, Nigeria.", "message", 0, RunUsage())
 
         with TemporaryDirectory() as directory:
             database = Database(Path(directory) / "product.db")
@@ -122,8 +123,8 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_partial_agent_result_is_delivered_and_counts_as_one_search(self):
         class PartialFinder(FakeProductFinder):
-            async def run(self, chat, user, text, *, photos=False, session_key=None):
-                return AgentReply("Partial listing https://example.com/car", "results", 1, [], RunUsage(10, 0, 0, 2))
+            async def run(self, chat, user, text, *, session_key=None, before_search=None):
+                return AgentReply("Partial listing https://example.com/car", "results", 1, RunUsage(10, 0, 0, 2))
 
         with TemporaryDirectory() as directory:
             database = Database(Path(directory) / "product.db")
@@ -150,7 +151,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             await service.respond(update(2, 42, "/skip"))
             await service.respond(update(3, 42, "customer@example.com"))
             denied = await service.respond(update(4, 42, "/schedule 07:00 | Find a Toyota Camry"))
-            self.assertIn("Tier 2", denied[1])
+            self.assertIn("scheduled searches", denied[1])
             accounts.set_plan(42, "tier2_monthly", datetime.now(timezone.utc) + timedelta(days=30))
             accepted = await service.respond(update(5, 42, "/schedule 07:00 | Find a Toyota Camry"))
             self.assertIn("scheduled", accepted[1])
@@ -161,26 +162,12 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Scheduled search", response.text)
             self.assertEqual(finder.calls[-1], (42, 42, "Find a Toyota Camry"))
 
-    async def test_tier3_photos_are_sent_after_the_result(self):
-        class PhotoFinder(FakeProductFinder):
-            async def run(self, chat, user, text, *, photos=False, session_key=None):
-                self.calls.append((chat, user, photos))
-                return AgentReply("Found 5 listings", "results", 5,
-                                  [{"url": "https://cdn.example/photo.jpg", "caption": "A car"}], RunUsage())
-
-        class PhotoBot(FakeBot):
-            def __init__(self):
-                super().__init__()
-                self.fail_once = False
-                self.photos = []
-
-            async def send_photo(self, chat, url, caption):
-                self.photos.append((chat, url, caption))
-
+    async def test_tier3_results_are_delivered_as_text(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "product.db"
             inbox, database = Inbox(path), Database(path)
-            accounts, finder, bot = Accounts(database), PhotoFinder(), PhotoBot()
+            accounts, finder, bot = Accounts(database), FakeProductFinder(), FakeBot()
+            bot.fail_once = False
             accounts.get_or_create(42, 42)
             accounts.save_name(42, "Olusegun")
             accounts.save_email(42, "customer@example.com")
@@ -189,11 +176,47 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(worker(inbox, ConversationService(finder, accounts=accounts), bot))
             try:
                 async with asyncio.timeout(4):
-                    while not bot.photos:
+                    while not bot.sent:
                         await asyncio.sleep(0.05)
-                self.assertEqual(finder.calls, [(42, 42, True)])
-                self.assertEqual(bot.photos, [(42, "https://cdn.example/photo.jpg", "A car")])
+                self.assertEqual(finder.calls, [(42, 42, "Find a Mercedes GLE")])
                 self.assertIn("Olusegun", bot.sent[0][1])
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                inbox.close()
+
+    async def test_old_queued_photos_and_invoices_are_retired_without_resending_text(self):
+        class Bot(FakeBot):
+            def __init__(self):
+                super().__init__()
+                self.invoices = []
+                self.fail_once = False
+
+            async def send_photo(self, *args):
+                raise AssertionError("Removed photo feature must not send images")
+
+            async def send_invoice(self, chat, invoice):
+                self.invoices.append((chat, invoice))
+
+        with TemporaryDirectory() as directory:
+            inbox = Inbox(Path(directory) / "queue.db")
+            bot = Bot()
+            inbox.ingest([update(1, 42, "Find a car")])
+            inbox.claim()
+            invoice = {"title": "Tier 1", "amount": 1000}
+            old_reply = json.dumps({"delivery_version": 1, "text": "Already sent",
+                                    "photos": [{"url": "https://cdn.example/car.jpg"}], "invoice": invoice})
+            inbox.prepare(1, old_reply)
+            inbox.claim()
+            inbox.part_sent(1, 1)
+            inbox.retry(1)
+            task = asyncio.create_task(worker(inbox, ConversationService(FakeFinder()), bot))
+            try:
+                async with asyncio.timeout(4):
+                    while inbox.db.execute("SELECT COUNT(*) FROM telegram_inbox WHERE state!='done'").fetchone()[0]:
+                        await asyncio.sleep(0.05)
+                self.assertEqual(bot.invoices, [])
+                self.assertEqual(bot.sent, [])
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -295,6 +318,13 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(parts), 1)
         self.assertTrue(all(len(part.encode("utf-16-le")) // 2 <= 40 for part in parts))
 
+    def test_telegram_polling_defaults_on_and_can_be_disabled(self):
+        env = {"TELEGRAM_BOT_TOKEN": "bot", "OPENAI_API_KEY": "key"}
+        self.assertTrue(Settings.from_env(env).telegram_polling_enabled)
+        self.assertFalse(Settings.from_env({**env, "TELEGRAM_POLLING_ENABLED": "false"}).telegram_polling_enabled)
+        with self.assertRaisesRegex(ValueError, "TELEGRAM_POLLING_ENABLED"):
+            Settings.from_env({**env, "TELEGRAM_POLLING_ENABLED": "invalid"})
+
     def test_configuration_requires_both_keys(self):
         with self.assertRaises(ValueError):
             Settings.from_env({"OPENAI_API_KEY": "key"})
@@ -305,7 +335,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(settings.allowed_user_ids, frozenset({42, 99}))
         self.assertNotIn("secret", repr(settings))
-        self.assertEqual(settings.payment_ngn_bank, "Test account 0101234567")
+        self.assertFalse(hasattr(settings, "payment_ngn_bank"))
         self.assertNotIn("0101234567", repr(settings))
         settings = Settings.from_env({
             "TELEGRAM_BOT_TOKEN": "bot", "OPENAI_API_KEY": "key", "MYSQL_HOST": "mysql",

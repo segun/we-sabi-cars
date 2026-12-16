@@ -8,8 +8,14 @@ if [[ -e "$archive_path" ]]; then
   exit 1
 fi
 umask 077
-tar -C "$project_dir" --exclude='__pycache__' --exclude='*.pyc' --exclude='.env' --exclude='.env.*' \
-  --exclude='*.sqlite3*' --exclude='*.pem' --exclude='*.key' \
-  -czf "$archive_path" pyproject.toml README.md copy-code.sh src scripts deploy
+# Allow only the public server template, matching copy-code.sh. A pattern like
+# .env.* alone misses named files such as deploy/nextline.env.local.
+(
+  cd "$project_dir"
+  printf '%s\0' pyproject.toml uv.lock README.md docs/bachs.md copy-code.sh deploy/nextline.env.example
+  find src scripts deploy \( -name '__pycache__' -o -name '*.env' -o -name '*.env.*' \) -prune \
+    -o ! -type d -print0
+) | tar -C "$project_dir" --exclude='*.pyc' --exclude='*.sqlite3*' --exclude='*.pem' --exclude='*.key' \
+  -czf "$archive_path" --null -T -
 printf 'Deployment archive created: %s\n' "$archive_path"
 printf 'Secrets, local databases, virtual environments and backups were not included.\n'

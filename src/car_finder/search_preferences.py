@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
 import ipaddress
@@ -87,6 +87,8 @@ class SearchContext:
     sites: list[str] | None = None  # None = not chosen; [] = unrestricted
     make: str | None = None
     model: str | None = None
+    vehicle_description: str | None = None
+    requirements: list[str] = field(default_factory=list)
     offer_location_default: bool = False
     offer_sites_default: bool = False
     needs_site_input: bool = False

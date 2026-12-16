@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from hashlib import scrypt, sha256
 import hmac
+from http import HTTPStatus
 import json
 import re
 import secrets
@@ -13,9 +14,11 @@ import uuid
 from car_finder.accounts import is_greeting, valid_email
 from car_finder.account_links import linked_counterpart, subscription_owner
 from car_finder.database import Database
-from car_finder.delivery import Delivery
+from car_finder.delivery import Delivery, clean_listing_citations, legacy_listing_urls
 from car_finder.listing_history import ListingHistory
+from car_finder.login_attempts import LoginAttempts
 from car_finder.marketing import Marketing
+from car_finder.storage import queued_update
 
 
 def now() -> str:
@@ -55,6 +58,7 @@ class WebsiteStore:
 
     def __init__(self, database: Database):
         self.db = database
+        self.login_attempts = LoginAttempts(database, "email")
         self.listing_history = ListingHistory(database)
         self.marketing = Marketing(database)
         with database.transaction(write=True) as q:
@@ -115,7 +119,9 @@ class WebsiteStore:
         token = secrets.token_urlsafe(32)
         current = datetime.now(timezone.utc)
         with self.db.transaction(write=True) as q:
-            if q.execute("SELECT user_id FROM website_accounts WHERE email_key=?", (email.casefold(),)).fetchone():
+            email_key = email.casefold()
+            failures = self.login_attempts.check(q, email_key)
+            if q.execute("SELECT user_id FROM website_accounts WHERE email_key=?", (email_key,)).fetchone():
                 raise ValueError("This email already has a website account. Please sign in.")
             # Website IDs are reserved in a negative, JavaScript-safe range;
             # Telegram private-user IDs are positive. Existing IDs never change.
@@ -126,9 +132,10 @@ class WebsiteStore:
             self.marketing.candidate(q, user_id)
             q.execute("INSERT INTO customer_channels(user_id, channel) VALUES (?, 'website')", (user_id,))
             q.execute("INSERT INTO website_accounts(email_key, user_id, password_hash) VALUES (?, ?, ?)",
-                      (email.casefold(), user_id, hashed_password))
+                      (email_key, user_id, hashed_password))
             q.execute("INSERT INTO website_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
                       (token_hash(token), user_id, current.isoformat(), (current + timedelta(days=90)).isoformat()))
+            self.login_attempts.reset(q, email_key, failures)
         return token
 
     def sign_in_verified(self, email: str, name: str = "") -> tuple[str, int]:
@@ -138,8 +145,10 @@ class WebsiteStore:
             raise ValueError("Invalid account details.")
         current, token = datetime.now(timezone.utc), secrets.token_urlsafe(32)
         with self.db.transaction(write=True) as q:
+            email_key = email.casefold()
+            failures = self.login_attempts.check(q, email_key)
             row = q.execute("SELECT user_id FROM website_accounts WHERE email_key=?" + self.db.for_update,
-                            (email.casefold(),)).fetchone()
+                            (email_key,)).fetchone()
             if row:
                 user_id = row["user_id"]
             else:
@@ -150,35 +159,71 @@ class WebsiteStore:
                 self.marketing.candidate(q, user_id)
                 q.execute("INSERT INTO customer_channels(user_id,channel) VALUES (?, 'website')", (user_id,))
                 q.execute("INSERT INTO website_accounts(email_key,user_id,password_hash) VALUES (?, ?, 'otp-only')",
-                          (email.casefold(), user_id))
+                          (email_key, user_id))
             q.execute("INSERT INTO website_sessions(token_hash,user_id,created_at,expires_at) VALUES (?, ?, ?, ?)",
                       (token_hash(token), user_id, current.isoformat(), (current + timedelta(days=90)).isoformat()))
+            self.login_attempts.reset(q, email_key, failures)
         return token, user_id
 
     def login(self, email: str, password: str) -> str:
-        with self.db.transaction() as q:
-            row = q.execute("SELECT user_id, password_hash FROM website_accounts WHERE email_key=?",
-                            (email.strip().casefold(),)).fetchone()
-        dummy = "scrypt$" + "00" * 16 + "$" + "00" * 32
-        valid = check_password(password, row["password_hash"] if row else dummy)
-        if not row or not valid:
-            raise ValueError("Incorrect email or password.")
-        token, current = secrets.token_urlsafe(32), datetime.now(timezone.utc)
+        email_key = email.strip().casefold()
+        invalid = "Incorrect email or password."
+        error = None
         with self.db.transaction(write=True) as q:
-            q.execute("INSERT INTO website_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-                      (token_hash(token), row["user_id"], current.isoformat(), (current + timedelta(days=90)).isoformat()))
+            row = q.execute("SELECT user_id, password_hash FROM website_accounts WHERE email_key=?",
+                            (email_key,)).fetchone()
+            if not row:
+                check_password(password, "scrypt$" + "00" * 16 + "$" + "00" * 32)
+                raise ValueError(invalid)
+            failures = self.login_attempts.check(q, email_key)
+            if check_password(password, row["password_hash"]):
+                token, current = secrets.token_urlsafe(32), datetime.now(timezone.utc)
+                q.execute("INSERT INTO website_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                          (token_hash(token), row["user_id"], current.isoformat(), (current + timedelta(days=90)).isoformat()))
+                self.login_attempts.reset(q, email_key, failures)
+            else:
+                error = self.login_attempts.failure(q, email_key, failures, invalid, HTTPStatus.UNAUTHORIZED)
+        if error:
+            raise error
         return token
 
     def session(self, token: str) -> dict | None:
         if not token or len(token) > 200:
             return None
         with self.db.transaction() as q:
-            row = q.execute("""SELECT c.user_id, c.full_name, c.email, c.registration_state, s.expires_at
-                FROM website_sessions s JOIN customers c ON c.user_id=s.user_id WHERE s.token_hash=?""",
+            row = q.execute("""SELECT c.user_id,
+                    COALESCE(NULLIF(TRIM(c.full_name), ''), NULLIF(TRIM(t.full_name), '')) AS full_name,
+                    c.email, c.registration_state, s.expires_at
+                FROM website_sessions s JOIN customers c ON c.user_id=s.user_id
+                JOIN website_accounts w ON w.user_id=s.user_id
+                LEFT JOIN login_attempts a ON a.kind='email' AND a.identifier=w.email_key
+                LEFT JOIN customer_identity_links l ON l.website_user_id=c.user_id
+                LEFT JOIN customers t ON t.user_id=l.telegram_user_id WHERE s.token_hash=? AND COALESCE(a.locked,0)=0""",
                             (token_hash(token),)).fetchone()
         if not row or datetime.fromisoformat(row["expires_at"]) <= datetime.now(timezone.utc):
             return None
         return dict(row)
+
+    def complete_name(self, user_id: int, name: str) -> str:
+        """Save a missing website name without replacing an existing linked name."""
+        if not isinstance(name, str):
+            raise ValueError("Please enter your full name.")
+        name = name.strip()
+        if not 2 <= len(name) <= 200 or name.startswith("/") or is_greeting(name):
+            raise ValueError("Please enter your full name.")
+        with self.db.transaction(write=True) as q:
+            other = linked_counterpart(q, user_id)
+            rows = q.execute("SELECT user_id,full_name FROM customers WHERE user_id IN (?, ?) ORDER BY user_id"
+                             + self.db.for_update, (user_id, other if other is not None else user_id)).fetchall()
+            names = {row["user_id"]: (row["full_name"] or "").strip() for row in rows}
+            if user_id not in names:
+                raise ValueError("Account not found.")
+            saved = names[user_id] or names.get(other) or name
+            if not names[user_id]:
+                q.execute("UPDATE customers SET full_name=? WHERE user_id=?", (saved, user_id))
+            if other is not None and other in names and not names[other]:
+                q.execute("UPDATE customers SET full_name=? WHERE user_id=?", (saved, other))
+        return saved
 
     def logout(self, token: str) -> None:
         with self.db.transaction(write=True) as q:
@@ -194,11 +239,12 @@ class WebsiteStore:
                 WHERE c.user_id=?""" + self.db.for_update, (user_id,)).fetchone()
         if (not row or row["channel"] != "telegram" or row["registration_state"] != "complete" or
                 (row["email"] or "").strip().casefold() != row["email_key"]):
-            raise ValueError("Please verify your Telegram account email before using the payment page.")
+            raise ValueError("Please verify your Telegram account email before opening the website.")
         other = linked_counterpart(q, user_id)
         if q.execute("SELECT user_id FROM customer_blocks WHERE user_id IN (?, ?)",
                      (user_id, other if other is not None else user_id)).fetchone():
             raise ValueError("Your account is blocked. Please contact support.")
+        self.login_attempts.check(q, row["email_key"])
         return row
 
     def issue_payment_handoff(self, user_id: int) -> str:
@@ -269,7 +315,7 @@ class WebsiteStore:
             q.execute("INSERT INTO website_messages(message_id,user_id,role,content,created_at) VALUES (?, ?, 'user', ?, ?)",
                       (key, user_id, Delivery(text).serialize(), now()))
             q.execute("INSERT INTO telegram_inbox(update_id,conversation,payload,state) VALUES (?, ?, ?, 'pending')",
-                      (update_id, f"website:{user_id}", json.dumps(update, ensure_ascii=False)))
+                      (update_id, f"website:{user_id}", json.dumps(queued_update(update), ensure_ascii=False)))
         return True
 
     def messages(self, user_id: int) -> tuple[list[dict], bool]:
@@ -280,9 +326,18 @@ class WebsiteStore:
                                 (f"website:{user_id}",)).fetchone()["total"]
         messages = []
         for row in reversed(rows):
-            content = Delivery.deserialize(row["content"])
-            messages.append({"id": row["message_id"], "role": row["role"], "text": content.text,
-                             "photos": content.photos, "created_at": row["created_at"]})
+            content = Delivery.deserialize(
+                row["content"], retired_reply=(lambda: "Open the current options with /pay")
+                if row["role"] == "assistant" else None)
+            message = {"id": row["message_id"], "role": row["role"], "text": content.text,
+                       "created_at": row["created_at"]}
+            if row["role"] == "assistant":
+                listings = content.listings or [{"url": url} for url in legacy_listing_urls(content.text)]
+                if listings:
+                    message["text"] = clean_listing_citations(content.text, listings)
+                    message["listing_urls"] = [item["url"] for item in listings
+                                               if isinstance(item, dict) and isinstance(item.get("url"), str)]
+            messages.append(message)
         return messages, bool(pending)
 
     def deliver(self, user_id: int, update_id: int, delivery: Delivery) -> None:
@@ -293,7 +348,7 @@ class WebsiteStore:
             q.execute(self.db.ignore_insert + " INTO website_messages(message_id,user_id,role,content,created_at) "
                       "VALUES (?, ?, 'assistant', ?, ?)",
                       (f"reply:{update_id}", user_id, delivery.serialize(), now()))
-            self.listing_history.record(user_id, delivery.listings, query=q)
+            self.listing_history.record(user_id, delivery.listings, scheduled=delivery.scheduled, query=q)
             if delivery.reservation_id and delivery.listings:
                 reservation = q.execute("SELECT status FROM result_reservations WHERE request_id=? AND user_id=?" + self.db.for_update,
                                         (delivery.reservation_id, owner)).fetchone()

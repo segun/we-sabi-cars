@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from car_finder.accounts import Accounts
-from car_finder.agent import AgentReply, CarFinderAgent, ListingLocation, ListingLocations, SearchAnswer
+from car_finder.agent import AgentReply, CarFinderAgent, SearchAnswer
 from car_finder.analytics import RunUsage
 from car_finder.database import Database
 from car_finder.delivery import Delivery
@@ -50,49 +50,45 @@ class ScheduledHistoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_finds_replacements_for_seen_urls_and_vins(self):
         vin = "1VXBR12EXCP901214"
         previous = "https://www.cars.com/vehicledetail/old?utm_source=mail"
-        self.history.record(42, [{"url": previous, "vin": vin}])
+        self.history.record(42, [{"url": previous, "vin": vin}], scheduled=True)
         fresh = [f"https://cars.com/vehicledetail/new-{number}" for number in range(5)]
         duplicates = [listing("https://cars.com/vehicledetail/old?utm_campaign=one"),
                       listing("https://cars.com/vehicledetail/other").model_copy(update={"vin": vin})]
-        first = SearchAnswer(kind="results", message="", listings=duplicates + [listing(url) for url in fresh[:3]])
-        second = SearchAnswer(kind="results", message="", listings=[listing(url) for url in fresh[3:]])
+        first = SearchAnswer(kind="results", message="", listings=duplicates + [listing(url) for url in fresh])
         first_urls = [item.url for item in first.listings]
-        checked = ListingLocations(locations=[ListingLocation(url=url, location="Dallas, TX") for url in fresh])
         self.criteria()
-        self.finder.agent.model = ScriptedModel([(first, first_urls, []), (second, fresh[3:], [])])
-        self.finder.location_agent.model = ScriptedModel([(checked, fresh, fresh)])
+        self.finder.agent.model = ScriptedModel([(first, first_urls, [])])
 
         reply = await self.finder.run(42, 42, "Find a Toyota Camry", session_key="daily")
         self.assertEqual(reply.result_count, 5)
         self.assertEqual({item["url"] for item in reply.listings}, set(fresh))
         self.assertNotIn("vehicledetail/old", reply.text)
         self.assertNotIn("vehicledetail/other", reply.text)
-        self.assertIn(previous, str(self.finder.agent.model.inputs[0]))
+        self.assertIn(vin, str(self.finder.agent.model.inputs[0]))
+        self.assertNotIn(previous, str(self.finder.agent.model.inputs[0]))
 
-        self.history.record(42, reply.listings)
+        self.history.record(42, reply.listings, scheduled=True)
         repeated = SearchAnswer(kind="results", message="", listings=[listing(url) for url in fresh])
         self.criteria()
         self.finder.agent.model = ScriptedModel([(repeated, fresh, []) for _ in range(3)])
-        self.finder.location_agent.model = ScriptedModel([])
         again = await self.finder.run(42, 42, "Find a Toyota Camry", session_key="daily")
         self.assertEqual(again.result_count, 0)
         self.assertEqual(again.listings, [])
-        self.assertIn("couldn't verify any new listings", again.text)
+        self.assertIn("couldn't find any new listings", again.text)
         self.assertTrue(all(url not in again.text for url in fresh))
 
     async def test_no_new_results_release_search_allowance(self):
         urls = [f"https://cars.com/vehicledetail/{number}" for number in range(5)]
-        self.history.record(42, [{"url": url} for url in urls])
+        self.history.record(42, [{"url": url} for url in urls], scheduled=True)
         answer = SearchAnswer(kind="results", message="", listings=[listing(url) for url in urls])
         self.criteria()
         self.finder.agent.model = ScriptedModel([(answer, urls, []) for _ in range(3)])
-        self.finder.location_agent.model = ScriptedModel([])
         service = ConversationService(self.finder, accounts=self.accounts)
         update = {"update_id": 200, "_scheduled": {"schedule_id": "daily", "local_day": "2026-11-23"},
                   "message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
                               "text": "Find a Toyota Camry"}}
         _, delivery = await service.respond(update)
-        self.assertIn("couldn't verify any new listings", delivery.text)
+        self.assertIn("couldn't find any new listings", delivery.text)
         self.assertEqual(delivery.listings, [])
         with self.db.transaction() as q:
             self.assertIsNone(q.execute("SELECT request_id FROM result_reservations WHERE request_id=?",
@@ -102,10 +98,8 @@ class ScheduledHistoryTests(unittest.IsolatedAsyncioTestCase):
         urls = [f"https://cars.com/vehicledetail/new-{number}" for number in range(3)]
         answer = SearchAnswer(kind="results", message="", listings=[listing(url) for url in urls])
         none = SearchAnswer(kind="no_results", message="", listings=[])
-        checked = ListingLocations(locations=[ListingLocation(url=url, location="Dallas, TX") for url in urls])
         self.criteria()
         self.finder.agent.model = ScriptedModel([(answer, urls, []), (none, [], []), (none, [], [])])
-        self.finder.location_agent.model = ScriptedModel([(checked, urls, urls)])
         service = ConversationService(self.finder, accounts=self.accounts)
         update = {"update_id": 201, "_scheduled": {"schedule_id": "daily", "local_day": "2026-11-23"},
                   "message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
@@ -113,14 +107,13 @@ class ScheduledHistoryTests(unittest.IsolatedAsyncioTestCase):
         _, delivery = await service.respond(update)
         self.assertIn("Found: 3 listings", delivery.text)
         self.assertEqual(len(delivery.listings), 3)
-        self.assertIs(service.check_scheduled_delivery(42, delivery), delivery)
+        self.assertIs(service.check_listing_delivery(42, delivery), delivery)
         service.finish_delivery(delivery, delivered=True)
-        self.history.record(42, delivery.listings)
+        self.history.record(42, delivery.listings, scheduled=True)
         self.assertEqual(self.accounts.used_today(42), 1)
 
         self.criteria()
         self.finder.agent.model = ScriptedModel([(answer, urls, []) for _ in range(3)])
-        self.finder.location_agent.model = ScriptedModel([])
         again = await self.finder.run(42, 42, "Find a Toyota Camry", session_key="daily")
         self.assertEqual(again.result_count, 0)
         self.assertTrue(all(url not in again.text for url in urls))
@@ -167,10 +160,10 @@ class ScheduledHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.accounts.reserve_result(42, "telegram:777"))
         delivery = Delivery("\n".join(item["url"] for item in listings), reservation_id="telegram:777",
                             listings=listings, scheduled=True)
-        self.history.record(42, [listings[1]])
-        checked = service.check_scheduled_delivery(42, delivery)
+        self.history.record(42, [listings[1]], scheduled=True)
+        checked = service.check_listing_delivery(42, delivery)
         self.assertEqual(checked.listings, [])
-        self.assertIn("couldn't verify any new listings", checked.text)
+        self.assertIn("couldn't find any new listings", checked.text)
         self.assertFalse(any(item["url"] in checked.text for item in listings))
         with self.db.transaction() as q:
             self.assertIsNone(q.execute("SELECT request_id FROM result_reservations WHERE request_id=?",
@@ -184,17 +177,17 @@ class ScheduledHistoryTests(unittest.IsolatedAsyncioTestCase):
         class Finder:
             model = "test"
             async def run(self, chat, user, text, **kwargs):
-                return AgentReply(result_text, "results", 5, [], RunUsage(), refs)
+                return AgentReply(result_text, "results", 5, RunUsage(), refs)
 
         class Bot:
             def __init__(self):
                 self.parts = []
             async def typing(self, chat):
                 pass
-            async def send_message(self, chat, part):
+            async def send_message(self, chat, part, *, entities=None, reply_markup=None):
                 if self.parts:
                     raise TelegramError("sendMessage", 403)
-                self.parts.append(part)
+                self.parts.append((part, {entity["url"] for entity in entities or []}))
 
         result_text = text
         inbox = Inbox(self.path)
@@ -217,9 +210,47 @@ class ScheduledHistoryTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, return_exceptions=True)
         self.assertEqual(len(bot.parts), 1)
         seen = self.history.snapshot(42)[0]
+        delivered_urls = bot.parts[0][1] | {url for url in urls if url in bot.parts[0][0]}
         for url in urls:
-            self.assertEqual(bool(listing_fingerprints(url) & seen), url in bot.parts[0])
+            self.assertEqual(bool(listing_fingerprints(url) & seen), url in delivered_urls)
+        vins, saved_urls = self.history.recent_identifiers(42)
+        self.assertEqual(vins, [])
+        self.assertEqual(set(saved_urls), delivered_urls)
         self.assertEqual(self.accounts.used_today(42), 0)
+
+    async def test_telegram_scheduled_delivery_records_only_scheduled_history(self):
+        url, vin = "https://cars.com/car/scheduled", "1HGCM82633A000001"
+
+        class Finder:
+            model = "test"
+            async def run(self, chat, user, text, **kwargs):
+                return AgentReply("Found " + url, "results", 1, RunUsage(), [{"url": url, "vin": vin}])
+
+        class Bot:
+            async def typing(self, chat):
+                pass
+            async def send_message(self, chat, text):
+                pass
+
+        inbox = Inbox(self.path)
+        self.addCleanup(inbox.close)
+        inbox.ingest([{"update_id": 501, "_scheduled": {"schedule_id": "daily", "local_day": "2026-11-25"},
+                       "message": {"chat": {"id": 42, "type": "private"},
+                                   "from": {"id": 42}, "text": "Find a Toyota Camry"}}])
+        task = asyncio.create_task(worker(inbox, ConversationService(Finder(), accounts=self.accounts), Bot()))
+        try:
+            async with asyncio.timeout(5):
+                while True:
+                    with self.db.transaction() as q:
+                        row = q.execute("SELECT state FROM telegram_inbox WHERE update_id=501").fetchone()
+                    if row["state"] == "done":
+                        break
+                    await asyncio.sleep(.02)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(self.history.recent_identifiers(42), ([], []))
+        self.assertEqual(self.history.recent_identifiers(42, scheduled=True), ([vin], []))
 
 
 if __name__ == "__main__":

@@ -1,9 +1,13 @@
+from payment_fixtures import Provider
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 import asyncio
 import uuid
+
+import pymysql
 
 from car_finder.accounts import Accounts
 from car_finder.admin_web import AdminApplication
@@ -25,6 +29,7 @@ class MarketingTests(TestCase):
         self.store = WebsiteStore(self.db)
         self.management = Management(self.db)
         self.marketing = Marketing(self.db)
+        self.provider = Provider(self.accounts)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -45,6 +50,58 @@ class MarketingTests(TestCase):
     def rows(self):
         return {(row["source"], row["content"]):row for row in self.marketing.report()["rows"]}
 
+    def test_payment_tracking_queries_use_mysql_safe_parameters(self):
+        # Check the SQL with the actual PyMySQL formatter before executing it
+        # in the test database; this needs no running MySQL server.
+        connection = pymysql.connect(user="test", defer_connect=True)
+        connection.server_status = 0
+        mysql_cursor = connection.cursor()
+        formatted = []
+
+        class MySQLCheckedQuery:
+            def __init__(self, query):
+                self.query = query
+
+            def execute(self, sql, params=()):
+                formatted.append(mysql_cursor.mogrify(sql.replace("?", "%s"), params))
+                return self.query.execute(sql, params)
+
+        def checked_purchase(marketing):
+            purchase = marketing.purchase
+            def run(query, *args, **kwargs):
+                return purchase(MySQLCheckedQuery(query), *args, **kwargs)
+            return patch.object(marketing, "purchase", side_effect=run)
+
+        self.accounts.get_or_create(42, 42)
+        self.accounts.mark_verified_email(42, "person@example.com", channel="telegram")
+        with checked_purchase(self.accounts.marketing):
+            for _ in range(2):
+                result = self.provider.pay(42, "tier1_weekly")
+                self.assertEqual(result["status"], "paid")
+        self.assertEqual(self.accounts.get(42).plan.code, "tier1_weekly")
+        with self.db.transaction() as q:
+            events = q.execute("SELECT kind FROM marketing_events WHERE kind IN ('purchase', 'renewal') ORDER BY kind").fetchall()
+        self.assertEqual([event["kind"] for event in events], ["purchase", "renewal"])
+        self.assertEqual(sum("SELECT COUNT(*) AS total FROM subscription_changes" in sql for sql in formatted), 2)
+
+    def test_failed_payment_tracking_rolls_back_and_can_be_retried(self):
+        self.accounts.get_or_create(42, 42)
+        payment = self.provider.begin(42, "tier1_weekly")
+        self.provider.complete(payment)
+        raw, headers = self.provider.signed(payment)
+        with patch.object(self.accounts.marketing, "purchase", side_effect=pymysql.err.ProgrammingError("SQL error")):
+            with self.assertRaises(pymysql.err.ProgrammingError):
+                self.provider.payments.webhook(raw, headers)
+        self.assertEqual(self.accounts.get(42).plan.code, "free")
+        self.assertEqual(self.management.payments()[0]["status"], "pending")
+        with self.db.transaction() as q:
+            self.assertEqual(q.execute("SELECT COUNT(*) FROM bachs_events").fetchone()[0], 0)
+        self.provider.payments.webhook(raw, headers)
+        self.assertEqual(self.management.payments()[0]["status"], "paid")
+        self.assertEqual(self.accounts.get(42).plan.code, "tier1_weekly")
+        with self.db.transaction() as q:
+            self.assertEqual(q.execute("SELECT COUNT(*) AS total FROM subscription_segments").fetchone()["total"], 1)
+
     def test_attribution_from_visit_to_verified_signup_first_listing_and_confirmed_payment(self):
         token = self.visit()
         user_id = self.verified_website(token)
@@ -53,16 +110,15 @@ class MarketingTests(TestCase):
                            listings=[{"url":"https://example.com/car/1"}]))
         self.store.deliver(user_id, 101, Delivery("Found a match", reservation_id="website:101",
                            listings=[{"url":"https://example.com/car/1"}]))
-        self.management.seed_bank_details("Bank account", "")
-        payment = self.management.create_payment(user_id, "tier1_monthly", "NGN", "website:payment", channel="website")
-        self.management.report_payment(user_id, payment["reference"], 75000)
+        payment = self.provider.begin(user_id, "tier1_monthly")
         self.assertEqual(self.rows()[("meta", "a")]["purchases"], 0)
-        self.management.review_payment(payment["reference"], "admin", approve=True)
+        self.provider.complete(payment)
+        self.provider.notify(payment)
         self.marketing.save_spend({"date":self.marketing.report()["end"], "source":"meta", "medium":"paid_social",
             "campaign":"ng_launch", "content":"a", "currency":"NGN", "amount":"5000", "impressions":1000, "clicks":50})
         result = self.rows()[("meta", "a")]
         self.assertEqual((result["visits"], result["registrations"], result["first_searches"], result["paying_customers"], result["purchases"]), (1,1,1,1,1))
-        self.assertEqual(result["revenue"], {"NGN":"75000.00"})
+        self.assertEqual(result["revenue"], {"USD":"15.00"})
         self.assertEqual((result["spend"], result["impressions"], result["clicks"]), ({"NGN":"5000"}, 1000, 50))
         self.accounts.mark_verified_email(user_id, "person@example.com", channel="website")
         self.assertEqual(self.rows()[("meta", "a")]["registrations"], 1)
@@ -71,10 +127,8 @@ class MarketingTests(TestCase):
         user_id = self.verified_website(self.visit())
         self.accounts.reserve_result(user_id, "website:empty")
         self.accounts.finish_result("website:empty", delivered=False)
-        self.management.seed_bank_details("Bank account", "")
-        payment = self.management.create_payment(user_id, "tier1_weekly", "NGN", "website:reject", channel="website")
-        self.management.report_payment(user_id, payment["reference"], 25000)
-        self.management.review_payment(payment["reference"], "admin", approve=False)
+        payment = self.provider.begin(user_id, "tier1_weekly")
+        self.provider.notify(payment, "collection.failed")
         result = self.rows()[("meta", "a")]
         self.assertEqual((result["first_searches"], result["purchases"]), (0,0))
 
@@ -135,7 +189,7 @@ class MarketingTests(TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.marketing.save_spend(bad)
 
-    def test_telegram_start_link_attribution_and_refunded_stars(self):
+    def test_telegram_start_link_attribution_and_website_purchase(self):
         token = self.visit(source="snapchat", variant="b")
         service = ConversationService(object(), accounts=self.accounts, management=self.management)
         update = {"update_id":1, "message":{"chat":{"id":42,"type":"private"},
@@ -143,35 +197,22 @@ class MarketingTests(TestCase):
         asyncio.run(service.respond(update))
         self.accounts.mark_verified_email(42, "tele@example.com", channel="telegram")
         self.assertEqual(self.rows()[("snapchat","b")]["registrations"], 1)
-        self.management.save_payment_configuration({"payment_method":"stars"})
-        stars = service.stars
-        stars.present_terms(42)
-        stars.accept_terms(42)
-        invoice = stars.create_invoice(42, "tier1_weekly", "star-request")
-        receipt = {"currency":"XTR", "total_amount":invoice["stars"], "invoice_payload":invoice["payload"],
-                   "telegram_payment_charge_id":"star-charge"}
-        stars.complete(42, receipt)
-        stars.complete(42, receipt)
-        self.assertEqual(self.rows()[("snapchat","b")]["revenue"], {"XTR":"1000"})
-        stars.mark_refunded(42, receipt)
-        self.assertEqual(self.rows()[("snapchat","b")]["revenue"], {})
+        _, user = self.store.sign_in_verified("tele@example.com")
+        self.accounts.mark_verified_email(user, "tele@example.com", channel="website")
+        self.provider.pay(user, "tier1_weekly")
+        self.assertEqual(self.rows()[("snapchat","b")]["revenue"], {"USD":"5.00"})
 
     def test_existing_payer_renewal_is_revenue_not_a_new_payer(self):
         self.accounts.get_or_create(42, 42)
         self.accounts.mark_verified_email(42, "existing@example.com", channel="telegram")
-        self.management.seed_bank_details("Bank account", "")
-        first = self.management.create_payment(42, "tier1_weekly", "NGN", "first", channel="telegram")
-        self.management.report_payment(42, first["reference"], 25000)
-        self.management.review_payment(first["reference"], "admin", approve=True)
+        self.provider.pay(42, "tier1_weekly")
         # Simulate an older payment that predates this tracking feature.
         with self.db.transaction(write=True) as q:
             q.execute("DELETE FROM marketing_events WHERE kind='purchase'")
         self.assertTrue(self.marketing.link(42, self.visit(source="meta",variant="b")))
-        renewal = self.management.create_payment(42, "tier1_weekly", "NGN", "renewal", channel="telegram")
-        self.management.report_payment(42, renewal["reference"], 25000)
-        self.management.review_payment(renewal["reference"], "admin", approve=True)
+        self.provider.pay(42, "tier1_weekly")
         result = self.rows()[("meta","b")]
-        self.assertEqual((result["paying_customers"],result["purchases"],result["revenue"]), (0,1,{"NGN":"25000.00"}))
+        self.assertEqual((result["paying_customers"],result["purchases"],result["revenue"]), (0,1,{"USD":"5.00"}))
 
 
 class MarketingHTTPTests(TestCase):

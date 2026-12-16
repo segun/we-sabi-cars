@@ -17,8 +17,12 @@ def initialize_links(database: Database) -> None:
         )""")
 
 
-def subscription_owner(q, user_id: int) -> int:
-    row = q.execute("SELECT telegram_user_id FROM customer_identity_links WHERE website_user_id=?", (user_id,)).fetchone()
+def subscription_owner(q, user_id: int, *, lock: bool = False) -> int:
+    # In a write transaction, defer MySQL's consistent read snapshot until the
+    # shared customer row is locked, so linked channels see each other's grants.
+    suffix = " FOR UPDATE" if lock and q.mysql else ""
+    row = q.execute("SELECT telegram_user_id FROM customer_identity_links WHERE website_user_id=?" + suffix,
+                    (user_id,)).fetchone()
     return row["telegram_user_id"] if row else user_id
 
 

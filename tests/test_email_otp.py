@@ -1,3 +1,4 @@
+from payment_fixtures import Provider, seed_legacy
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -12,6 +13,7 @@ from car_finder.analytics import Analytics, RunUsage
 from car_finder.agent import AgentReply
 from car_finder.database import Database
 from car_finder.email_otp import EmailOTP, EmailUnavailable, cloudflare_sender
+from car_finder.login_attempts import LoginDenied
 from car_finder.management import Management
 from car_finder.plans import PLANS, plan_expiry
 from car_finder.schedules import Schedules
@@ -23,8 +25,8 @@ from car_finder.website_store import WebsiteStore
 class Finder:
     model = "test"
 
-    async def run(self, chat, user, text, *, photos=False, session_key=None):
-        return AgentReply("Found 5 Toyotas", "results", 5, [], RunUsage(10, 0, 0, 2))
+    async def run(self, chat, user, text, *, session_key=None):
+        return AgentReply("Found 5 Toyotas", "results", 5, RunUsage(10, 0, 0, 2))
 
     async def reset(self, chat, user):
         pass
@@ -82,7 +84,7 @@ class EmailOTPTests(unittest.IsolatedAsyncioTestCase):
         self.accounts.save_name(42, "Olu")
         self.accounts.save_email(42, "olu@example.com")
         expiry = datetime.now(timezone.utc) + timedelta(days=20)
-        self.accounts.set_plan(42, "tier2_monthly", expiry)
+        seed_legacy(self.accounts, 42, "tier2_monthly", expiry)
         await self.verify_telegram()
         token, web, note = self.website_sign_in("OLU@example.com")
         self.assertIsNone(note)
@@ -126,11 +128,11 @@ class EmailOTPTests(unittest.IsolatedAsyncioTestCase):
         self.accounts.save_email(42, "olu@example.com")
         _, web, _ = self.website_sign_in()
         expiry = datetime.now(timezone.utc) + timedelta(days=14)
-        self.accounts.set_plan(web, "tier2_monthly", expiry)
+        seed_legacy(self.accounts, web, "tier2_monthly", expiry)
         self.assertTrue(self.accounts.reserve_vin(web, "website-before-link"))
         self.accounts.finish_vin("website-before-link", delivered=True)
         renewed_expiry = plan_expiry(PLANS["tier2_monthly"], expiry)
-        self.accounts.set_plan(web, "tier2_monthly", renewed_expiry)
+        seed_legacy(self.accounts, web, "tier2_monthly", renewed_expiry)
         await self.verify_telegram()
         self.assertEqual(self.accounts.get(42).plan.code, "tier2_monthly")
         self.assertEqual(self.accounts.get(web).plan_expires_at, renewed_expiry)
@@ -180,6 +182,7 @@ class EmailOTPTests(unittest.IsolatedAsyncioTestCase):
         _, web, _ = self.website_sign_in()
         await self.service.respond(self.telegram(30, "/editprofile"))
         await self.service.respond(self.telegram(31, "/skip"))
+        self.assertEqual(self.accounts.get(42).full_name, "Olu")
         self.assertIn("six-digit", (await self.service.respond(self.telegram(32, "new@example.com")))[1])
         self.assertEqual(self.accounts.get(web).email, "olu@example.com")
         await self.service.respond(self.telegram(33, self.sent[-1][1]))
@@ -200,6 +203,7 @@ class EmailOTPTests(unittest.IsolatedAsyncioTestCase):
                 "chat": {"id": web, "type": "private"}, "from": {"id": web}, "text": text}}
         await self.service.respond(update(70, "/editprofile"))
         await self.service.respond(update(71, "/skip"))
+        self.assertEqual(self.accounts.get(web).full_name, "Olu")
         self.assertIn("six-digit", (await self.service.respond(update(72, "new@example.com")))[1])
         self.assertEqual(self.accounts.get(42).email, "olu@example.com")
         await self.service.respond(update(73, self.sent[-1][1]))
@@ -212,10 +216,7 @@ class EmailOTPTests(unittest.IsolatedAsyncioTestCase):
         self.accounts.save_email(42, "olu@example.com")
         await self.verify_telegram()
         _, web, _ = self.website_sign_in()
-        self.management.save_payment_configuration({"ngn_bank": "Example Bank\nAccount: 123"})
-        payment = self.management.create_payment(web, "tier1_monthly", "NGN", "web-pay", channel="website")
-        self.management.report_payment(42, payment["reference"], "75000")
-        self.management.review_payment(payment["reference"], "admin", approve=True)
+        Provider(self.accounts).pay(web, "tier1_monthly")
         self.assertEqual(self.accounts.get(42).plan.code, "tier1_monthly")
         self.store.enqueue(web, "Find a Toyota in Lagos", str(uuid.uuid4()))
         task = asyncio.create_task(worker(self.inbox, self.service, NoTelegram(), self.store))
@@ -251,7 +252,7 @@ class EmailOTPTests(unittest.IsolatedAsyncioTestCase):
         self.accounts.save_name(42, "Olu")
         self.accounts.save_email(42, "olu@example.com")
         expiry = datetime.now(timezone.utc) + timedelta(days=20)
-        self.accounts.set_plan(42, "tier2_monthly", expiry)
+        seed_legacy(self.accounts, 42, "tier2_monthly", expiry)
         token, web, _ = self.website_sign_in()
         self.accounts.set_plan(web, "tier1_monthly", expiry)
         result = await self.verify_telegram()
@@ -260,12 +261,68 @@ class EmailOTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.accounts.get(web).plan.code, "tier1_monthly")
         self.assertEqual(self.accounts.get(42).plan.code, "tier2_monthly")
 
-    def test_otp_attempt_limit_expiry_and_one_time_use(self):
+    @patch("car_finder.login_attempts.time", return_value=1000.25)
+    def test_simultaneous_code_failures_stop_at_cooldown_and_success_resets_count(self, clock):
+        email = "olu@example.com"
+        challenge = self.otp.issue("website", email)
+        code = self.sent[-1][1]
+        wrong = "000000" if code != "000000" else "000001"
+        other_worker = EmailOTP(self.db, self.otp.secret, sender=self.otp.sender)
+
+        def attempt(index):
+            worker = self.otp if index % 2 else other_worker
+            with self.assertRaises(LoginDenied) as denied:
+                worker.verify(challenge, wrong, purpose="website")
+            return denied.exception.status
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            statuses = list(pool.map(attempt, range(6)))
+        self.assertCountEqual(statuses, [400, 400, 429, 429, 429, 429])
+        with self.assertRaisesRegex(LoginDenied, "5 minutes"):
+            other_worker.verify(challenge, code, purpose="website")
+        with self.db.transaction() as q:
+            self.assertEqual(q.execute("SELECT attempts FROM email_otp_challenges WHERE challenge_id=?",
+                                       (challenge,)).fetchone()["attempts"], 3)
+        clock.return_value += 300
+        self.otp.verify(challenge, code, purpose="website")
+        second = self.otp.issue("website", email.upper())
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.otp.verify(second, code, purpose="telegram", user_id=99)
+        with self.assertRaisesRegex(LoginDenied, "4 more failed attempts"):
+            self.otp.verify(second, "not-a-code", purpose="website")
+
+    @patch("car_finder.login_attempts.time", return_value=1000.25)
+    def test_changing_an_unverified_telegram_email_keeps_the_account_attempt_count(self, clock):
+        self.accounts.get_or_create(42, 42)
+        address = "first@example.com"
+        first = self.otp.issue("telegram", address, user_id=42)
+        for _ in range(2):
+            with self.assertRaisesRegex(LoginDenied, "Incorrect code"):
+                self.otp.verify(first, "wrong", purpose="telegram", user_id=42)
+        with self.db.transaction(write=True) as q:
+            q.execute("UPDATE email_otp_challenges SET created_at=? WHERE challenge_id=?",
+                      ((datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(), first))
+        second, warning = self.otp.issue_with_warning("telegram", "second@example.com", user_id=42)
+        self.assertIn("3 more failed attempts", warning)
+        with self.assertRaisesRegex(LoginDenied, "5 minutes"):
+            self.otp.verify(second, "wrong", purpose="telegram", user_id=42)
+        clock.return_value += 300
+        for message in ("One more failed attempt", "permanently locked"):
+            with self.assertRaisesRegex(LoginDenied, message):
+                self.otp.verify(second, "wrong", purpose="telegram", user_id=42)
+        with self.assertRaisesRegex(LoginDenied, "permanently locked"):
+            self.otp.issue("telegram", "third@example.com", user_id=42)
+        # An unverified Telegram user cannot spend another customer's attempts.
+        web, warning = self.otp.issue_with_warning("website", address)
+        self.assertIsNone(warning)
+        self.otp.verify(web, self.sent[-1][1], purpose="website")
+
+    def test_exhausted_legacy_challenge_expiry_and_one_time_use(self):
         challenge = self.otp.issue("website", "olu@example.com")
         code = self.sent[-1][1]
-        for _ in range(5):
-            with self.assertRaisesRegex(ValueError, "Incorrect"):
-                self.otp.verify(challenge, "not-a-code", purpose="website")
+        # A challenge exhausted before account-level limits were introduced.
+        with self.db.transaction(write=True) as q:
+            q.execute("UPDATE email_otp_challenges SET attempts=5 WHERE challenge_id=?", (challenge,))
         with self.assertRaisesRegex(ValueError, "expired"):
             self.otp.verify(challenge, code, purpose="website")
         with self.db.transaction(write=True) as q:

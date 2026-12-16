@@ -17,7 +17,7 @@ document.querySelectorAll("[data-chat-prompt]").forEach(link => link.addEventLis
   try { sessionStorage.setItem("wesabicars_prompt", link.dataset.chatPrompt); } catch (_) {}
 }));
 
-const formatPrice = amount => "₦" + Number(amount).toLocaleString("en-NG");
+const formatPrice = amount => "$" + Number(amount).toLocaleString("en-US");
 const count = value => value === null ? "Unlimited" : String(value);
 fetch("/api/plans").then(response => {
   if (!response.ok) throw new Error("Unavailable");
@@ -26,10 +26,10 @@ fetch("/api/plans").then(response => {
   const byCode = Object.fromEntries(plans.map(plan => [plan.code, plan]));
   const groups = [
     {name:"Free", plan:byCode.free, price:"Free", period:"A good place to start"},
-    {name:"Tier 1", plan:byCode.tier1_monthly, price:formatPrice(byCode.tier1_monthly.price_ngn),
-     period:`per month · ${formatPrice(byCode.tier1_weekly.price_ngn)} weekly`},
-    {name:"Tier 2", plan:byCode.tier2_monthly, price:formatPrice(byCode.tier2_monthly.price_ngn), period:"per month"},
-    {name:"Tier 3", plan:byCode.tier3_monthly, price:formatPrice(byCode.tier3_monthly.price_ngn), period:"per month", featured:true},
+    {name:"Tier 1", plan:byCode.tier1_monthly, price:formatPrice(byCode.tier1_monthly.price_usd),
+     period:`per month · ${formatPrice(byCode.tier1_weekly.price_usd)} weekly`},
+    {name:"Tier 2", plan:byCode.tier2_monthly, price:formatPrice(byCode.tier2_monthly.price_usd), period:"per month"},
+    {name:"Tier 3", plan:byCode.tier3_monthly, price:formatPrice(byCode.tier3_monthly.price_usd), period:"per month", featured:true},
   ];
   const grid = document.querySelector("#plans-grid");
   grid.replaceChildren(...groups.map(group => {
@@ -39,16 +39,11 @@ fetch("/api/plans").then(response => {
     const price = document.createElement("strong"); price.className = "plan-price"; price.textContent = group.price;
     const period = document.createElement("span"); period.className = "plan-period"; period.textContent = group.period;
     const list = document.createElement("ul");
-    const vinDetails = group.name === "Tier 1"
-      ? `${group.plan.vin_checks_per_payment} VIN checks per monthly payment · ${byCode.tier1_weekly.vin_checks_per_payment} per weekly payment`
-      : group.plan.vin_checks_per_payment === null ? "Unlimited VIN checks"
-      : group.plan.vin_checks_per_payment === 0 ? "No VIN checks"
-      : `${group.plan.vin_checks_per_payment} VIN checks per payment`;
-    const details = [`${count(group.plan.daily_results)} search result${group.plan.daily_results === 1 ? "" : "s"} per day`, vinDetails];
+    const details = [group.featured ? "Unlimited searches · fair use applies" :
+      `${count(group.plan.daily_results)} search${group.plan.daily_results === 1 ? "" : "es"} per day`, "Up to 5 cars per search"];
     if (group.plan.scheduled_searches) details.push("Daily searches for fresh listings");
-    if (group.plan.listing_photos) details.push("Available listing photos");
     for (const detail of details) { const item = document.createElement("li"); item.textContent = detail; list.append(item); }
-    const link = document.createElement("a"); link.href = "/chat"; link.textContent = "Start a conversation";
+    const link = document.createElement("a"); link.href = group.name === "Free" ? "/chat" : "/chat#plans"; link.textContent = group.name === "Free" ? "Start a conversation" : "Choose a plan";
     card.append(name, price, period, list, link); return card;
   }));
 }).catch(() => {

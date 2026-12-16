@@ -3,16 +3,37 @@
 from __future__ import annotations
 
 import re
+import html
+from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urlsplit
 
 from car_finder.vin import normalize_vin
+from car_finder.report_proxy import share_report_id
+
+
+class _TextOnly(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+def clean_provider_text(value: object) -> str:
+    text = html.unescape(str(value))
+    if re.search(r"</?[a-zA-Z][^>]*>", text):
+        parser = _TextOnly()
+        parser.feed(text)
+        text = " ".join(parser.parts)
+    text = re.sub(r"(?i)(?:https?://)?(?:www\.)?goodcars?\.com\S*", "", text)
+    return " ".join(text.split())
 
 
 def _value(value: object, *, limit: int = 300) -> str | None:
     if value is None or isinstance(value, (dict, list, bool)):
         return None
-    text = " ".join(str(value).split())
+    text = clean_provider_text(value)
     if not text or text in {"-", "--"}:
         return None
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
@@ -20,19 +41,6 @@ def _value(value: object, *, limit: int = 300) -> str | None:
 
 def _mapping(value: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
-
-
-def _report_link(value: object) -> str | None:
-    if not isinstance(value, str) or any(char.isspace() for char in value):
-        return None
-    try:
-        parts = urlsplit(value)
-        if (parts.scheme != "https" or parts.hostname not in {"goodcar.com", "www.goodcar.com", "business.goodcar.com"}
-                or parts.username or parts.password or parts.port not in (None, 443)):
-            return None
-    except ValueError:
-        return None
-    return value
 
 
 def _declared_vins(content: dict[str, Any]) -> list[str]:
@@ -56,7 +64,7 @@ def matches_vin(vin: str, content: dict[str, Any]) -> bool:
 
 def has_report_content(content: dict[str, Any]) -> bool:
     """Do not charge a customer's daily allowance for empty section placeholders."""
-    if _report_link(content.get("sharableReportLink")):
+    if share_report_id(content.get("sharableReportLink")):
         return True
     mileage = _value(_mapping(content.get("section_mileage")).get("lastReportedMileage"))
     if mileage and mileage.casefold() not in {"n/a", "na", "no data", "not available", "unknown"}:
@@ -84,11 +92,13 @@ def _event(record: object) -> str:
     for key, value in record.items():
         if isinstance(value, (dict, list, bool)) or value is None:
             continue
-        if str(key).lower().replace("_", "") in {"vin", "authorization", "apikey", "accesstoken", "password"}:
+        normalized = str(key).lower().replace("_", "")
+        if (normalized in {"vin", "authorization", "apikey", "accesstoken", "password"}
+                or normalized.endswith(("url", "link", "image"))):
             continue
         text = _value(value, limit=200)
         if text:
-            label = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(key)).replace("_", " ")
+            label = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", clean_provider_text(key)).replace("_", " ")
             pairs.append(f"{label.capitalize()}: {text}")
     return " | ".join(pairs) or "Record returned; see the full report."
 
@@ -114,12 +124,12 @@ def _risk_records(lines: list[str], label: str, section: object, record_key: str
         lines.append(f"{label}: Details not available in this response.")
 
 
-def render_comprehensive_report(vin: str, content: dict[str, Any]) -> str:
-    """Return a compact summary; the provider's share link supplies the full report."""
+def render_comprehensive_report(vin: str, content: dict[str, Any], *, report_url: str | None = None) -> str:
+    """Return a compact summary with our own report link, when available."""
     main = _mapping(content.get("main"))
     vehicle = _mapping(main.get("vehicleDataRaw"))
-    link = _report_link(content.get("sharableReportLink"))
-    lines = [f"VIN history report: {vin}", "Source: GoodCar (U.S. vehicle history records)"]
+    link = report_url
+    lines = [f"VIN history report: {vin}", "U.S. vehicle history records"]
 
     vehicle_name = " ".join(part for key in ("year", "make", "model") if (part := _value(vehicle.get(key))))
     vehicle_name = vehicle_name or _value(_mapping(main.get("reportFor")).get("text"))
@@ -186,7 +196,7 @@ def render_comprehensive_report(vin: str, content: dict[str, Any]) -> str:
             lines.append(f"{label}: {len(records)} returned{suffix}.")
 
     if link:
-        lines.extend(("", "Full GoodCar report: " + link))
+        lines.extend(("", "Full report: " + link))
     else:
         lines.extend(("", "A full report link was not available in this response."))
     lines.append("\nRecords and coverage vary. Missing records do not prove a clean history; "

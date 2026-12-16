@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import calendar
+import logging
 from datetime import datetime, timedelta, timezone
 import re
 from zoneinfo import ZoneInfo
 
 from car_finder.database import Database
+from car_finder.login_attempts import LoginAttempts
 from car_finder.marketing import Marketing
-from car_finder.plans import PLANS, Plan, active_plan, plan_expiry
+from car_finder.plans import PLANS, Plan, active_plan, legacy_plan, segment_plan
 from car_finder.account_links import initialize_links, linked_counterpart, subscription_owner
+from car_finder.subscription_upgrades import active_segment, initialize_subscriptions, queue_plan, unrevoked_segments, utc
 
 
 @dataclass(frozen=True)
@@ -51,8 +54,10 @@ def is_greeting(value: str) -> bool:
 class Accounts:
     def __init__(self, database: Database, timezone_name: str = "Africa/Lagos"):
         self.db = database
+        self.login_attempts = LoginAttempts(database, "email")
         self.timezone = ZoneInfo(timezone_name)
         initialize_links(database)
+        initialize_subscriptions(database)
         self.marketing = Marketing(database, timezone_name)
         with self.db.transaction(write=True) as q:
             q.execute("""
@@ -79,6 +84,20 @@ class Accounts:
             """)
             if not self.db.mysql:
                 q.execute("CREATE INDEX IF NOT EXISTS result_user_day ON result_reservations(user_id, local_day, status)")
+            search_index = ", INDEX manual_search_user (user_id, created_at)" if database.mysql else ""
+            q.execute(f"""CREATE TABLE IF NOT EXISTS manual_search_attempts (
+                request_id VARCHAR(100) PRIMARY KEY, user_id BIGINT NOT NULL, created_at VARCHAR(40) NOT NULL,
+                warned INTEGER NOT NULL, pause_minutes INTEGER NOT NULL{search_index}
+            )""")
+            if not database.mysql:
+                q.execute("CREATE INDEX IF NOT EXISTS manual_search_user ON manual_search_attempts(user_id, created_at)")
+            credit_index = ", INDEX vin_credit_owner (user_id, request_id)" if database.mysql else ""
+            q.execute(f"""CREATE TABLE IF NOT EXISTS vin_credits (
+                order_id VARCHAR(40) PRIMARY KEY, user_id BIGINT NOT NULL,
+                request_id VARCHAR(100) UNIQUE, created_at VARCHAR(40) NOT NULL{credit_index}
+            )""")
+            if not database.mysql:
+                q.execute("CREATE INDEX IF NOT EXISTS vin_credit_owner ON vin_credits(user_id, request_id)")
             vin_index = ", INDEX vin_user_day (user_id, local_day, status)" if self.db.mysql else ""
             q.execute(f"""CREATE TABLE IF NOT EXISTS vin_reservations (
                 request_id VARCHAR(100) PRIMARY KEY, user_id BIGINT NOT NULL,
@@ -116,12 +135,18 @@ class Accounts:
                 details TEXT NOT NULL, created_at VARCHAR(40) NOT NULL
             )""")
 
-    def _account(self, row, now: datetime | None = None, *, plan_row=None) -> Account:
+    def _account(self, row, now: datetime | None = None, *, plan_row=None, segment=None) -> Account:
         plan_row = plan_row or row
         expires = _dt(plan_row["plan_expires_at"])
+        plan = active_plan(plan_row["plan_code"], expires, now)
+        if not segment and plan.code != "free":
+            plan = legacy_plan(plan.code)
+        if segment:
+            plan = segment_plan(segment)
+            expires = utc(segment["ends_at"])
         return Account(
             user_id=row["user_id"], chat_id=row["chat_id"], full_name=row["full_name"], email=row["email"],
-            registration_state=row["registration_state"], plan=active_plan(plan_row["plan_code"], expires, now),
+            registration_state=row["registration_state"], plan=plan,
             plan_expires_at=expires, has_car_context=bool(row["has_car_context"]),
             awaiting_clarification=bool(row["awaiting_clarification"]),
         )
@@ -150,14 +175,16 @@ class Accounts:
                 "SELECT user_id FROM customer_registration_origins WHERE user_id=? AND first_update_id=?",
                 (user_id, update_id),
             ).fetchone())
-        return self._account(row, plan_row=plan_row), created or initial_update
+            segment = active_segment(q, owner, datetime.now(timezone.utc))
+        return self._account(row, plan_row=plan_row, segment=segment), created or initial_update
 
-    def get(self, user_id: int) -> Account | None:
+    def get(self, user_id: int, now: datetime | None = None) -> Account | None:
         with self.db.transaction() as q:
             row = q.execute("SELECT * FROM customers WHERE user_id=?", (user_id,)).fetchone()
             owner = subscription_owner(q, user_id) if row else user_id
             plan_row = q.execute("SELECT plan_code, plan_expires_at FROM customers WHERE user_id=?", (owner,)).fetchone() if owner != user_id else None
-        return self._account(row, plan_row=plan_row) if row else None
+            segment = active_segment(q, owner, now or datetime.now(timezone.utc)) if row else None
+        return self._account(row, now, plan_row=plan_row, segment=segment) if row else None
 
     def is_blocked(self, user_id: int) -> bool:
         with self.db.transaction() as q:
@@ -204,6 +231,10 @@ class Accounts:
             actual = q.execute("SELECT channel FROM customer_channels WHERE user_id=?", (user_id,)).fetchone()
             if (actual["channel"] if actual else "telegram") != channel:
                 raise ValueError("Invalid account channel.")
+            if row["email"] and row["email"].strip().casefold() != key:
+                previous = q.execute("SELECT email_key FROM verified_customer_emails WHERE user_id=?", (user_id,)).fetchone()
+                if previous:
+                    self.login_attempts.change_identifier(q, previous["email_key"], key)
             other = linked_counterpart(q, user_id)
             if expected_telegram_user_id is not None:
                 if channel != "website":
@@ -300,11 +331,11 @@ class Accounts:
                 preferences.lock_user(q, linked_id)
             blocked = q.execute("SELECT user_id FROM customer_blocks WHERE user_id IN (?, ?)",
                                 (website_id, telegram_id)).fetchone()
-            web_plan = active_plan(web["plan_code"], _dt(web["plan_expires_at"]), now)
-            telegram_plan = active_plan(telegram["plan_code"], _dt(telegram["plan_expires_at"]), now)
+            web_plan = self._account(web, now, segment=active_segment(q, website_id, now)).plan
+            telegram_plan = self._account(telegram, now, segment=active_segment(q, telegram_id, now)).plan
             if web_plan.code != "free" and telegram_plan.code != "free":
                 raise ValueError("Both accounts have active paid plans. Please contact the administrator so neither subscription is lost.")
-            if web_plan.code != "free":
+            if web_plan.code != "free" and web["plan_code"] != "free":
                 q.execute("UPDATE customers SET plan_code=?, plan_expires_at=? WHERE user_id=?",
                           (web["plan_code"], web["plan_expires_at"], telegram_id))
                 q.execute("INSERT INTO subscription_changes(change_id,user_id,plan_code,expires_at,recorded_at,source) "
@@ -315,7 +346,9 @@ class Accounts:
             elif not telegram["full_name"] and web["full_name"]:
                 q.execute("UPDATE customers SET full_name=? WHERE user_id=?", (web["full_name"], telegram_id))
             q.execute("UPDATE customers SET plan_code='free', plan_expires_at=NULL WHERE user_id=?", (website_id,))
-            for table in ("result_reservations", "vin_reservations"):
+            for table in ("result_reservations", "vin_reservations", "vin_credits", "manual_search_attempts"):
+                q.execute(f"UPDATE {table} SET user_id=? WHERE user_id=?", (telegram_id, website_id))
+            for table in ("subscription_segments", "subscription_purchase_quotes"):
                 q.execute(f"UPDATE {table} SET user_id=? WHERE user_id=?", (telegram_id, website_id))
             q.execute("INSERT INTO customer_identity_links(website_user_id,telegram_user_id,linked_at) VALUES (?, ?, ?)",
                       (website_id, telegram_id, now.isoformat()))
@@ -374,6 +407,9 @@ class Accounts:
                 existing = q.execute("SELECT user_id FROM website_accounts WHERE email_key=?", (email_key,)).fetchone()
                 if existing and existing["user_id"] != website_id:
                     raise ValueError("That email is already used by another website account.")
+                previous = q.execute("SELECT email_key FROM website_accounts WHERE user_id=?", (website_id,)).fetchone()
+                if previous:
+                    self.login_attempts.change_identifier(q, previous["email_key"], email_key)
                 q.execute("UPDATE website_accounts SET email_key=? WHERE user_id=?", (email_key, website_id))
                 if other is not None:
                     q.execute("UPDATE customers SET email=? WHERE user_id=?", (email, other))
@@ -391,7 +427,7 @@ class Accounts:
             )
 
     def set_plan(self, user_id: int, code: str, expires_at: datetime | None,
-                 *, source: str = "admin", extend_by_plan: bool = False) -> None:
+                 *, source: str = "admin", extend_by_plan: bool = False) -> dict:
         import uuid
         if code not in PLANS or (code != "free" and expires_at is None and not extend_by_plan):
             raise ValueError("A valid plan and expiry are required")
@@ -403,27 +439,62 @@ class Accounts:
             row = q.execute("SELECT * FROM customers WHERE user_id=?" + self.db.for_update, (user_id,)).fetchone()
             if not row:
                 raise ValueError("Account not found; the user must register first")
-            owner = subscription_owner(q, user_id)
+            owner = subscription_owner(q, user_id, lock=True)
             if owner != user_id:
                 row = q.execute("SELECT * FROM customers WHERE user_id=?" + self.db.for_update, (owner,)).fetchone()
             now = datetime.now(timezone.utc)
-            old_expiry = _dt(row["plan_expires_at"])
-            if old_expiry and old_expiry.tzinfo is None:
-                old_expiry = old_expiry.replace(tzinfo=timezone.utc)
-            if extend_by_plan:
-                start = old_expiry if code == row["plan_code"] and old_expiry and old_expiry > now else now
-                expires_at = plan_expiry(PLANS[code], start)
+            segments = [segment for segment in unrevoked_segments(q, owner, include_replaced=True)
+                        if utc(segment["ends_at"]) > now]
+            if code == "free":
+                for segment in segments:
+                    q.execute("INSERT INTO subscription_segment_revocations(segment_id,revoked_at,source) VALUES (?, ?, ?)",
+                              (segment["segment_id"], now.isoformat(), source[:100]))
             else:
-                start = (old_expiry if code == row["plan_code"] and old_expiry and old_expiry > now
-                         and expires_at and expires_at > old_expiry else now)
-            expiry = expires_at.isoformat() if expires_at else None
-            q.execute("UPDATE customers SET plan_code=?, plan_expires_at=? WHERE user_id=?", (code, expiry, owner))
+                duration = None if extend_by_plan else expires_at - now
+                if duration is not None and duration.total_seconds() <= 0:
+                    raise ValueError("A plan grant must end in the future")
+                return queue_plan(q, owner, row, code, now, source[:100], duration=duration)
+            q.execute("UPDATE customers SET plan_code='free', plan_expires_at=NULL WHERE user_id=?", (owner,))
             change_id = str(uuid.uuid4())
             q.execute("""INSERT INTO subscription_changes(change_id, user_id, plan_code, expires_at, recorded_at, source)
-                         VALUES (?, ?, ?, ?, ?, ?)""", (change_id, owner, code, expiry, now.isoformat(), source))
-            if code != "free" and expires_at and expires_at > start:
-                q.execute("INSERT INTO subscription_period_starts(change_id, starts_at) VALUES (?, ?)",
-                          (change_id, start.isoformat()))
+                         VALUES (?, ?, ?, ?, ?, ?)""", (change_id, owner, code, None, now.isoformat(), source))
+            return {"kind": "grant", "starts_at": now.isoformat(), "expires_at": None}
+
+    def check_fair_use(self, user_id: int, request_id: str, now: datetime | None = None) -> tuple[datetime | None, bool]:
+        """Return a pause deadline or a warning once per actual T3 manual marketplace search."""
+        with self.db.transaction(write=True) as q:
+            q.execute("SELECT user_id FROM customers WHERE user_id=?" + self.db.for_update, (user_id,)).fetchone()
+            owner = subscription_owner(q, user_id, lock=True)
+            if owner != user_id:
+                q.execute("SELECT user_id FROM customers WHERE user_id=?" + self.db.for_update, (owner,)).fetchone()
+            now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            last = q.execute("""SELECT created_at,pause_minutes FROM manual_search_attempts
+                WHERE user_id=? AND pause_minutes>0 AND created_at>? ORDER BY created_at DESC LIMIT 1""",
+                (owner, (now - timedelta(days=1)).isoformat())).fetchone()
+            if last:
+                until = utc(last["created_at"]) + timedelta(minutes=last["pause_minutes"])
+                if now < until:
+                    return until, False
+            day = now.astimezone(self.timezone).date().isoformat()
+            delivered = q.execute("""SELECT COUNT(*) AS n FROM result_reservations
+                WHERE user_id=? AND local_day=? AND status='completed'""", (owner, day)).fetchone()["n"]
+            if delivered < 30:
+                return None, False
+            prior = q.execute("SELECT warned FROM manual_search_attempts WHERE request_id=?", (request_id,)).fetchone()
+            if prior:
+                return None, bool(prior["warned"])
+            burst = q.execute("""SELECT COUNT(*) AS n, MAX(warned) AS warned FROM manual_search_attempts
+                WHERE user_id=? AND created_at>?""", (owner, (now - timedelta(minutes=5)).isoformat())).fetchone()
+            warn = burst["n"] >= 10 and not burst["warned"]
+            pause = 0
+            if burst["n"] >= 10 and burst["warned"]:
+                pause = min(60, last["pause_minutes"] * 2) if last else 15
+            q.execute("""INSERT INTO manual_search_attempts(request_id,user_id,created_at,warned,pause_minutes)
+                VALUES (?,?,?,?,?)""", (request_id, owner, now.isoformat(), int(warn), pause))
+            if pause or warn:
+                logging.getLogger(__name__).warning("Search fair use %s", "pause" if pause else "warning",
+                    extra={"details": {"user_id": owner, "pause_minutes": pause}})
+            return (now + timedelta(minutes=pause) if pause else None), warn
 
     def reserve_result(self, user_id: int, request_id: str, now: datetime | None = None) -> bool:
         return self._reserve_quota(user_id, request_id, "result_reservations", "daily_results", now)
@@ -514,13 +585,25 @@ class Accounts:
         return self._inferred_start(row["plan_code"], expiry, now, created), expiry
 
     @staticmethod
-    def _vin_usage_between(q, owner: int, start: datetime, now: datetime) -> int:
+    def _vin_usage_between(q, owner: int, start: datetime, now: datetime, *, exclusive_end: bool = False) -> int:
         first_second = start.strftime("%Y-%m-%dT%H:%M:%S")
         next_second = (now.replace(microsecond=0) + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S")
         rows = q.execute("""SELECT created_at FROM vin_reservations
-            WHERE user_id=? AND created_at>=? AND created_at<? AND status IN ('reserved', 'completed')""",
+            WHERE user_id=? AND created_at>=? AND created_at<? AND status IN ('reserved', 'completed')
+            AND NOT EXISTS (SELECT 1 FROM vin_credits c WHERE c.request_id=vin_reservations.request_id)""",
             (owner, first_second, next_second)).fetchall()
-        return sum(1 for reservation in rows if start <= _utc(reservation["created_at"]) <= now)
+        return sum(1 for reservation in rows if start <= _utc(reservation["created_at"])
+                   and (_utc(reservation["created_at"]) < now if exclusive_end else _utc(reservation["created_at"]) <= now))
+
+    def _segment_vin_usage(self, q, owner: int, segment, now: datetime) -> int:
+        used = self._vin_usage_between(q, owner, utc(segment["vin_starts_at"]), now)
+        carries = q.execute("SELECT starts_at,ends_at FROM subscription_segment_vin_carries WHERE segment_id=?",
+                            (segment["segment_id"],)).fetchall()
+        for carry in carries:
+            start, end = utc(carry["starts_at"]), min(utc(carry["ends_at"]), now)
+            if start < end:
+                used += self._vin_usage_between(q, owner, start, end, exclusive_end=True)
+        return used
 
     def _vin_used_in_allowance(self, q, owner: int, row, now: datetime) -> int:
         start, _ = self._vin_allowance_period(q, owner, row, now)
@@ -532,7 +615,7 @@ class Accounts:
             row = q.execute("SELECT * FROM customers WHERE user_id=?" + self.db.for_update, (user_id,)).fetchone()
             if row is None:
                 raise ValueError("Account is not registered")
-            owner = subscription_owner(q, user_id)
+            owner = subscription_owner(q, user_id, lock=True)
             if owner != user_id:
                 row = q.execute("SELECT * FROM customers WHERE user_id=?" + self.db.for_update, (owner,)).fetchone()
             # A payment may have completed while this request waited for the
@@ -544,17 +627,25 @@ class Accounts:
                 if existing["user_id"] != owner:
                     raise ValueError("Reservation belongs to another account")
                 return existing["status"] in {"reserved", "completed"}
-            limit = getattr(self._account(row, now).plan, limit_name)
+            segment = active_segment(q, owner, now)
+            limit = getattr(self._account(row, now, segment=segment).plan, limit_name)
             if limit is not None:
                 if table == "vin_reservations":
-                    count = self._vin_used_in_allowance(q, owner, row, now) if limit else 0
+                    count = (self._segment_vin_usage(q, owner, segment, now) if segment
+                             else self._vin_used_in_allowance(q, owner, row, now)) if limit else 0
                 else:
                     count = q.execute(
                         f"SELECT COUNT(*) AS total FROM {table} WHERE user_id=? AND local_day=? "
                         "AND status IN ('reserved', 'completed')", (owner, day),
                     ).fetchone()["total"]
                 if count >= limit:
-                    return False
+                    if table != "vin_reservations":
+                        return False
+                    credit = q.execute("""SELECT order_id FROM vin_credits WHERE user_id=? AND request_id IS NULL
+                        ORDER BY created_at, order_id LIMIT 1""" + self.db.for_update, (owner,)).fetchone()
+                    if not credit:
+                        return False
+                    q.execute("UPDATE vin_credits SET request_id=? WHERE order_id=?", (request_id, credit["order_id"]))
             q.execute(
                 f"INSERT INTO {table}(request_id, user_id, local_day, status, created_at) "
                 "VALUES (?, ?, ?, 'reserved', ?)", (request_id, owner, day, now.isoformat()),
@@ -577,7 +668,14 @@ class Accounts:
                         self.marketing.delivered(q, reservation["user_id"], request_id, "telegram")
                 q.execute(f"UPDATE {table} SET status='completed' WHERE request_id=?", (request_id,))
             else:
-                q.execute(f"DELETE FROM {table} WHERE request_id=? AND status='reserved'", (request_id,))
+                removed = q.execute(f"DELETE FROM {table} WHERE request_id=? AND status='reserved'", (request_id,)).rowcount
+                if removed and table == "vin_reservations":
+                    q.execute("UPDATE vin_credits SET request_id=NULL WHERE request_id=?", (request_id,))
+
+    def vin_credits(self, user_id: int) -> int:
+        with self.db.transaction() as q:
+            return q.execute("SELECT COUNT(*) AS n FROM vin_credits WHERE user_id=? AND request_id IS NULL",
+                             (subscription_owner(q, user_id),)).fetchone()["n"]
 
     def used_today(self, user_id: int, now: datetime | None = None) -> int:
         return self._used_today(user_id, "result_reservations", now)
@@ -593,11 +691,30 @@ class Accounts:
         with self.db.transaction() as q:
             owner = subscription_owner(q, user_id)
             row = q.execute("SELECT * FROM customers WHERE user_id=?", (owner,)).fetchone()
-            if not row or self._account(row, now).plan.code == "free":
+            segment = active_segment(q, owner, now) if row else None
+            if not row or self._account(row, now, segment=segment).plan.code == "free":
                 return 0, None
-            start, end = self._vin_allowance_period(q, owner, row, now)
-            used = self._vin_usage_between(q, owner, start, now)
+            start, end = ((utc(segment["vin_starts_at"]), utc(segment["ends_at"])) if segment
+                          else self._vin_allowance_period(q, owner, row, now))
+            used = (self._segment_vin_usage(q, owner, segment, now) if segment
+                    else self._vin_usage_between(q, owner, start, now))
             return used, end
+
+    def upcoming_periods(self, user_id: int, now: datetime | None = None) -> list[dict]:
+        from car_finder.subscription_upgrades import current_state, future_states
+
+        now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        with self.db.transaction() as q:
+            owner = subscription_owner(q, user_id)
+            row = q.execute("SELECT * FROM customers WHERE user_id=?", (owner,)).fetchone()
+            if not row:
+                return []
+            current = current_state(q, self, owner, row, now)
+            if not current:
+                return []
+            return [{"plan_code": period.plan.code, "starts_at": period.starts_at, "ends_at": period.ends_at,
+                     "vin_limit": period.plan.vin_checks_per_payment}
+                    for period in future_states(q, self, owner, row, current, now)]
 
     def _used_today(self, user_id: int, table: str, now: datetime | None = None) -> int:
         day = (now or datetime.now(timezone.utc)).astimezone(self.timezone).date().isoformat()

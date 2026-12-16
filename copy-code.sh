@@ -77,6 +77,8 @@ printf 'Synchronizing %s/ to %s:%s/\n' "$project_dir" "$deploy_host" "$deploy_pa
   --include='/scripts/***' \
   --include='/deploy/***' \
   --include='/pyproject.toml' \
+  --include='/docs/' \
+  --include='/docs/bachs.md' \
   --include='/README.md' \
   --include='/uv.lock' \
   --include='/copy-code.sh' \

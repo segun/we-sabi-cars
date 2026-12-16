@@ -56,11 +56,13 @@ Open another terminal **on your Mac**:
 
 ```bash
 cd /Users/aardvocate/src/car-finder
-./copy-code.sh --dry-run
+./deploy.sh --dry-run
 ./copy-code.sh
 ```
 
-Review the dry run before running the second command. The script uses rsync over SSH to copy the application to `drawback-web01:/opt/nextline/app` and removes obsolete files in the managed source paths. It excludes environment files, databases, virtual environments and backups. The server's `venv` and `migration` directories are outside the destination. Rsync must be installed on both machines. This script does not install dependencies or restart services.
+Review the dry run before copying. `./deploy.sh --dry-run` checks the public templates and runs `./copy-code.sh --dry-run` over SSH. To check the templates offline, run `./deploy.sh --check`.
+
+`./copy-code.sh` uses rsync over SSH to copy the application to `drawback-web01:/opt/nextline/app` and removes obsolete files in the managed source paths. It includes only the public server template `deploy/nextline.env.example` among environment files. It excludes databases, virtual environments and backups. The server's `venv` and `migration` directories are outside the destination. Rsync must be installed on both machines. This script does not install dependencies or restart services.
 
 ## 3. Install the Python application
 
@@ -105,6 +107,8 @@ The script refuses to create another host entry for an existing username because
 
 ## 5. Configure Nextline
 
+Use [nextline.env.example](nextline.env.example) for systemd. It shares the application settings in the local template and omits the SQLite path, MySQL root password, three Compose port publishing settings and local Bachs event simulator. Keep the server's MySQL connection, HTTPS cookie settings and admin port 8082 when updating an existing configuration.
+
 **On drawback-web01**, create the server configuration without overwriting an existing one:
 
 ```bash
@@ -120,8 +124,6 @@ For an existing installation, the old example setting `OPENAI_MODEL=gpt-6.2-astr
 OPENAI_CRITERIA_MODEL=gpt-6-luna
 OPENAI_CONVERSATION_MODEL=gpt-6-luna
 OPENAI_SEARCH_MODEL=gpt-6.1-terra
-OPENAI_PHOTO_SEARCH_MODEL=gpt-6.1-terra
-OPENAI_LOCATION_MODEL=gpt-6.1-terra
 OPENAI_SCHEDULE_MODEL=gpt-6-luna
 ```
 
@@ -304,6 +306,10 @@ The installer checks that `127.0.0.1:8082` serves the Nextline admin, refuses to
 
 Schedule a maintenance window and back up the database before changes, particularly schema changes.
 
+For a routine code update with the existing schema and installed units, run `./deploy.sh --dry-run` on your Mac to preview the transfer, then `./deploy.sh` to deploy. The script checks the public templates for missing, unexpected or duplicate keys and populated credential fields. It confirms that `/etc/nextline/nextline.env` exists and is nonempty before stopping services. It then copies the code, installs the package and restarts the services. A failure after shutdown leaves services stopped until you resolve the problem and restart them.
+
+The script leaves the contents of `/etc/nextline/nextline.env` untouched. Review any new settings in the server template and use `sudoedit /etc/nextline/nextline.env` on the server to set production values. For updates that include schema or unit changes, use the full procedure below.
+
 **On drawback-web01:**
 
 ```bash
@@ -331,4 +337,12 @@ sudo systemctl status nextline-bot nextline-website nextline-admin --no-pager
 
 `copy-code.sh` does not change `/etc/nextline/nextline.env` or restart services. Check the journals if installation, schema initialization or restart fails.
 
-Telegram payment links use `WEBSITE_PUBLIC_URL`, defaulting to `https://nextline.chat`. If the website uses another hostname, set its HTTPS origin in `/etc/nextline/nextline.env` before restarting the bot. The bot, website and admin must use the same database for handoff links and payment notifications.
+The schema service creates the subscription tables, `bachs_orders`, `bachs_events`, `vin_credits` and `manual_search_attempts`. Existing subscriptions and historical payment records are retained. The MySQL account needs its usual database-scoped `CREATE` and `INDEX` privileges. An existing `bachs_orders.charged_currency` column shorter than 64 characters also requires `ALTER` once. Schema initialization widens the column to store crypto network identifiers such as `BNB_BEP20`.
+
+### Bachs payments
+
+For the first production switch, use the [step-by-step Bachs rollout](BACHS.md). It covers live products, the existing MySQL server, verification and recovery.
+
+Keep checkout disabled until the [Bachs configuration](../docs/bachs.md#configuration) is complete. In production, use separate live products, the live key and the signing secret for `https://nextline.chat/api/bachs/webhook`. Use the deployed hostname if it differs. Subscribe to `checkout.completed`, `collection.succeeded`, `collection.failed` and `checkout.expired`. Forward the request body unchanged with the Bachs signature headers. Set `WEBSITE_PUBLIC_URL` to the public HTTPS origin in `/etc/nextline/nextline.env` so both the Telegram sign-in link and checkout return links use the correct website. The bot, website and admin share the database. Use a separate database for tests.
+
+For VIN reports, set `GOODCAR_API_KEY` and `WEBSITE_PUBLIC_URL` in `/etc/nextline/nextline.env`. Restart the bot and website. The website needs outbound HTTPS access to GoodCar to display the original public report through the WeSabiCars link; no R2 bucket or credentials are needed.

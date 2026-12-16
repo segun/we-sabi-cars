@@ -17,6 +17,7 @@ from car_finder.management import Management
 from car_finder.model_settings import AgentModelStore
 from car_finder.mysql_storage import initialize_agent_tables, initialize_inbox_tables
 from car_finder.schedules import Schedules
+from car_finder.search_blacklist import SearchBlacklist
 from car_finder.search_preferences import SearchPreferences
 from car_finder.vin import VinReportIds
 from car_finder.website_store import WebsiteStore
@@ -35,6 +36,7 @@ def initialize_schema(database: Database, *, timezone_name: str = "Africa/Lagos"
     Schedules(database, timezone_name)
     ListingHistory(database)
     SearchPreferences(database)
+    SearchBlacklist(database)
     Management(database)
     AgentModelStore(database)
     VinReportIds(database, reuse_days)

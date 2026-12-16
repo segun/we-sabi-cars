@@ -14,10 +14,11 @@ from car_finder.admin_web import AdminApplication
 from car_finder.agent import AgentReply
 from car_finder.analytics import Analytics, RunUsage
 from car_finder.database import Database
+from car_finder.delivery import Delivery
 from car_finder.email_otp import EmailOTP
 from car_finder.management import Management
 from car_finder.schedules import Schedules
-from car_finder.service import ConversationService, worker
+from car_finder.service import ConversationService, run_bot, worker
 from car_finder.storage import Inbox
 from car_finder.website import WebsiteApplication, WebsiteHandler
 from car_finder.website_store import WebsiteStore
@@ -29,17 +30,20 @@ class Finder:
     def __init__(self):
         self.calls = []
 
-    async def run(self, chat, user, text, *, photos=False, session_key=None):
+    async def run(self, chat, user, text, *, session_key=None):
         self.calls.append((chat, user, text, session_key))
         listings = [{"url": f"https://example.com/listing/{number}", "vin": ""} for number in range(5)]
         return AgentReply("Found 5 Toyotas.\n" + "\n".join(item["url"] for item in listings),
-                          "results", 5, [], RunUsage(10, 0, 0, 2), listings)
+                          "results", 5, RunUsage(10, 0, 0, 2), listings)
 
     async def reset(self, chat, user):
         pass
 
 
 class NoTelegram:
+    async def get_updates(self, offset):
+        raise AssertionError("Disabled Telegram polling must not request updates")
+
     async def typing(self, chat):
         raise AssertionError("Website chats must not use Telegram")
 
@@ -93,17 +97,33 @@ class WebsiteTests(unittest.IsolatedAsyncioTestCase):
         self.accounts.save_email(user_id, "new@example.com")
         self.assertEqual(self.store.session(self.store.login("new@example.com", "correct horse battery"))["user_id"], user_id)
 
-    async def test_website_chat_uses_shared_worker_and_tracks_source(self):
+    def test_past_messages_keep_text_without_exposing_removed_photo_links(self):
+        _, user_id = self.register()
+        old_message = json.dumps({"delivery_version": 1, "text": "Found a car",
+                                  "photos": [{"url": "https://cdn.example/car.jpg"}]})
+        with self.db.transaction(write=True) as q:
+            q.execute("INSERT INTO website_messages(message_id, user_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
+                      ("old-message", user_id, "assistant", old_message, "2026-11-01T00:00:00+00:00"))
+        messages, _ = self.store.messages(user_id)
+        self.assertEqual(messages[0]["text"], "Found a car")
+        self.assertNotIn("photos", messages[0])
+        self.assertNotIn("cdn.example", json.dumps(messages))
+
+    async def test_website_chat_uses_shared_worker_and_tracks_source_without_polling(self):
         _, user_id = self.register()
         client_id = str(uuid.uuid4())
         self.assertTrue(self.store.enqueue(user_id, "Find a Toyota in Lagos", client_id))
         self.assertFalse(self.store.enqueue(user_id, "Find a Toyota in Lagos", client_id))
         self.assertTrue(self.store.messages(user_id)[1])
-        task = asyncio.create_task(worker(self.inbox, self.service, NoTelegram(), self.store))
+        task = asyncio.create_task(run_bot(self.inbox, self.service, NoTelegram(), workers=1,
+                                           website_store=self.store, poll_telegram=False))
         try:
             async with asyncio.timeout(5):
                 while len(self.store.messages(user_id)[0]) < 2:
+                    if task.done():
+                        task.result()
                     await asyncio.sleep(.03)
+            self.assertFalse(task.done())
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -114,6 +134,19 @@ class WebsiteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.accounts.used_today(user_id), 1)
         self.assertEqual(self.analytics.report()["input_tokens"], 10)
         self.assertEqual(self.management.dashboard()["users"][0]["channel"], "website")
+
+    def test_website_history_retires_old_automated_payment_details_only(self):
+        _, user_id = self.register()
+        text = "Transfer to:\nExample Bank\nUse this exact payment narration/reference: ABC"
+        self.store.enqueue(user_id, text, str(uuid.uuid4()))
+        self.store.deliver(user_id, 123, Delivery(text))
+        self.store.send_admin(user_id, str(uuid.uuid4()), text)
+        messages, _ = self.store.messages(user_id)
+        by_role = {row["role"]: row["text"] for row in messages}
+        self.assertEqual(by_role["user"], text)
+        self.assertEqual(by_role["admin"], text)
+        self.assertNotIn("Example Bank", by_role["assistant"])
+        self.assertIn("/pay", by_role["assistant"])
 
     async def test_website_scheduled_search_and_admin_reply(self):
         _, user_id = self.register()
@@ -156,32 +189,22 @@ class WebsiteTests(unittest.IsolatedAsyncioTestCase):
                 while len(self.store.messages(user_id)[0]) < 2:
                     await asyncio.sleep(.02)
             second = self.store.messages(user_id)[0][-1]["text"]
-            self.assertIn("couldn't verify any new listings", second)
+            self.assertIn("couldn't find any new listings", second)
             self.assertNotIn("https://example.com/listing/0", second)
             self.assertEqual(self.accounts.used_today(user_id), 1)
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def test_website_bank_payment_when_telegram_uses_stars(self):
+    async def test_old_commands_only_open_the_site_picker(self):
         _, user_id = self.register()
-        self.management.save_payment_configuration({"payment_method": "stars",
-                                                     "ngn_bank": "Example Bank\nAccount: 123"})
-
-        def update(number, text):
-            return {"update_id": number, "_channel": "website", "message": {
-                "chat": {"id": user_id, "type": "private"}, "from": {"id": user_id}, "text": text}}
-
-        _, plans = await self.service.respond(update(100, "/pay"))
-        self.assertIn("/pay_tier2_monthly_ngn", plans)
-        _, instructions = await self.service.respond(update(101, "/pay_tier2_monthly_ngn"))
-        payment = self.management.payments()[0]
-        self.assertIn("Example Bank", instructions)
-        self.assertIn(payment["reference"], instructions)
-        await self.service.respond(update(102, f"/paid {payment['reference']} 250000"))
-        self.management.review_payment(payment["reference"], "admin", approve=True)
-        self.assertEqual(self.accounts.get(user_id).plan.code, "tier2_monthly")
-        self.assertEqual(self.management.payment_configuration()["payment_method"], "stars")
+        for number, text in enumerate(("/pay", "/pay_tier2_monthly_ngn", "/paid OLD 250000", "/stars")):
+            _, message = await self.service.respond({"update_id": number, "_channel": "website", "message": {
+                "chat": {"id": user_id, "type": "private"}, "from": {"id": user_id}, "text": text}})
+            self.assertIn("/pay", message)
+            self.assertNotIn("transfer", message.lower())
+        self.assertEqual(self.management.payments(), [])
+        self.assertEqual(self.accounts.get(user_id).plan.code, "free")
 
     async def test_email_is_required_for_new_and_existing_telegram_users(self):
         def update(number, text):
@@ -236,18 +259,34 @@ class WebsiteHTTPTests(unittest.TestCase):
         headers = dict(line.split(": ", 1) for line in lines[1:] if ": " in line)
         return status, headers, json.loads(body) if headers.get("Content-Type", "").startswith("application/json") else body
 
+    def test_only_loopback_sandbox_chat_allows_the_bachs_overlay(self):
+        def policy(path="/chat"):
+            return self.request("GET", path)[1]["Content-Security-Policy"]
+
+        self.assertNotIn("bachs.io", policy())
+        self.app.payments.settings = SimpleNamespace(environment="sandbox")
+        self.assertNotIn("bachs.io", policy())
+        self.app.payments.origin = "http://localhost:8000"
+        self.assertIn("script-src 'self' https://checkout.bachs.io/bachs.js;", policy())
+        self.assertIn("frame-src https://sandbox-checkout.bachs.io;", policy())
+        self.assertNotIn("bachs.io", policy("/"))
+        self.app.payments.settings = SimpleNamespace(environment="production")
+        self.assertNotIn("bachs.io", policy())
+        self.assertNotIn("unsafe-inline", policy())
+
     def test_registration_csrf_sessions_and_static_pages(self):
         self.assertEqual(self.request("GET", "/")[0], 200)
         self.assertEqual(self.request("GET", "/chat")[0], 200)
         self.assertEqual(self.request("GET", "/api/messages")[0], 401)
         self.assertEqual(self.request("POST", "/api/register", {"email": "", "password": "12345678"})[0], 410)
         self.assertEqual(self.request("POST", "/api/auth/start", {"email": ""})[0], 400)
-        status, _, body = self.request("POST", "/api/auth/start", {"name": "Olu", "email": "olu@example.com"})
+        status, _, body = self.request("POST", "/api/auth/start", {"email": "olu@example.com"})
         self.assertEqual(status, 200)
         challenge = body["challenge"]
         self.assertEqual(self.request("POST", "/api/auth/verify", {"challenge": challenge, "code": "wrong"})[0], 400)
         status, headers, body = self.request("POST", "/api/auth/verify", {"challenge": challenge, "code": self.codes[-1][1]})
         self.assertEqual(status, 200)
+        self.assertTrue(body["name_required"])
         self.assertIn("HttpOnly", headers["Set-Cookie"])
         self.assertIn("Secure", headers["Set-Cookie"])
         self.cookie, self.csrf = headers["Set-Cookie"].split(";", 1)[0], body["csrf"]
@@ -263,14 +302,54 @@ class WebsiteHTTPTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.request("POST", "/api/auth/verify", {"challenge": body["challenge"], "code": self.codes[-1][1]})[0], 200)
 
-    def test_public_plans_expose_payment_based_vin_allowances(self):
+    def test_email_sign_in_collects_name_only_once_after_verification(self):
+        self.assertEqual(self.request("POST", "/api/profile/name", {"name": "Olu Akintayo"})[0], 401)
+        status, _, body = self.request("POST", "/api/auth/start", {
+            "email": "olu@example.com", "name": "Ignored before verification"})
+        self.assertEqual(status, 200)
+        status, headers, result = self.request("POST", "/api/auth/verify", {
+            "challenge": body["challenge"], "code": self.codes[-1][1]})
+        self.assertEqual(status, 200)
+        self.assertTrue(result["name_required"])
+        self.cookie, self.csrf = headers["Set-Cookie"].split(";", 1)[0], result["csrf"]
+        session = self.request("GET", "/api/session")[2]
+        self.assertTrue(session["authenticated"])
+        self.assertTrue(session["name_required"])
+        self.assertIsNone(session["name"])
+        user_id = self.app.store.session(self.cookie.split("=", 1)[1])["user_id"]
+        self.assertEqual(self.request("POST", "/api/profile/name", {"name": "Olu Akintayo"}, csrf="wrong")[0], 403)
+        for invalid in ("", "  ", "hello", "/skip", None):
+            self.assertEqual(self.request("POST", "/api/profile/name", {"name": invalid})[0], 400)
+        self.assertEqual(self.request("POST", "/api/profile/name", {"name": "  Olu Akintayo  "})[2]["name"], "Olu Akintayo")
+        session = self.request("GET", "/api/session")[2]
+        self.assertEqual(session["name"], "Olu Akintayo")
+        self.assertFalse(session["name_required"])
+        self.assertEqual(self.app.accounts.get(user_id).registration_state, "complete")
+        self.assertEqual(self.request("POST", "/api/profile/name", {"name": "Different Name"})[2]["name"], "Olu Akintayo")
+
+        self.assertEqual(self.request("POST", "/api/logout", {})[0], 200)
+        self.cookie = self.csrf = ""
+        status, _, body = self.request("POST", "/api/auth/start", {"email": "OLU@example.com"})
+        self.assertEqual(status, 200)
+        status, headers, result = self.request("POST", "/api/auth/verify", {
+            "challenge": body["challenge"], "code": self.codes[-1][1]})
+        self.assertEqual(status, 200)
+        self.assertFalse(result["name_required"])
+        self.cookie, self.csrf = headers["Set-Cookie"].split(";", 1)[0], result["csrf"]
+        self.assertEqual(self.app.store.session(self.cookie.split("=", 1)[1])["user_id"], user_id)
+        self.assertEqual(self.request("GET", "/api/session")[2]["name"], "Olu Akintayo")
+
+    def test_public_plans_expose_usd_totals_and_separate_vin(self):
         status, _, body = self.request("GET", "/api/plans")
         self.assertEqual(status, 200)
         plans = {plan["code"]: plan for plan in body["plans"]}
-        self.assertEqual([plans[code]["vin_checks_per_payment"] for code in
+        self.assertEqual([plans[code]["price_usd"] for code in
                           ("free", "tier1_weekly", "tier1_monthly", "tier2_monthly", "tier3_monthly")],
-                         [0, 7, 30, 150, None])
+                         ["0.00", "5.00", "15.00", "30.00", "100.00"])
+        self.assertEqual(body["vin_price_usd"], "1.50")
+        self.assertTrue(all("price_ngn" not in plan and "vin_checks_per_payment" not in plan for plan in plans.values()))
         self.assertTrue(all("daily_vin_checks" not in plan for plan in plans.values()))
+        self.assertTrue(all("listing_photos" not in plan for plan in plans.values()))
 
     def test_verified_telegram_subscription_links_during_website_sign_in(self):
         accounts = self.app.accounts
@@ -286,12 +365,20 @@ class WebsiteHTTPTests(unittest.TestCase):
         status, headers, body = self.request("POST", "/api/auth/verify", {
             "challenge": body["challenge"], "code": self.codes[-1][1]})
         self.assertEqual(status, 200)
+        self.assertFalse(body["name_required"])
         self.cookie = headers["Set-Cookie"].split(";", 1)[0]
         session = self.request("GET", "/api/session")[2]
         self.assertTrue(session["linked"])
         website_id = self.app.store.session(self.cookie.split("=", 1)[1])["user_id"]
         self.assertEqual(accounts.get(website_id).plan.code, "tier2_monthly")
         self.assertEqual(accounts.get(website_id).full_name, "Olu")
+        # Previously linked accounts can have a missing website name; use the
+        # existing Telegram name rather than asking the same person again.
+        with self.app.store.db.transaction(write=True) as q:
+            q.execute("UPDATE customers SET full_name=NULL WHERE user_id=?", (website_id,))
+        session = self.request("GET", "/api/session")[2]
+        self.assertEqual(session["name"], "Olu")
+        self.assertFalse(session["name_required"])
 
 
 if __name__ == "__main__":

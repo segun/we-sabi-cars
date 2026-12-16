@@ -8,13 +8,16 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from car_finder.database import Database
 from car_finder.account_links import initialize_links, linked_counterpart, subscription_owner
-from car_finder.plans import active_plan
+from car_finder.plans import PLANS, active_plan
+from car_finder.subscription_upgrades import active_segment, initialize_subscriptions
+from car_finder.storage import queued_update
 
 
 class Schedules:
     def __init__(self, database: Database, timezone_name: str = "Africa/Lagos", *, require_verified_email: bool = False):
         self.db = database
         initialize_links(database)
+        initialize_subscriptions(database)
         self.require_verified_email = require_verified_email
         self.timezone_name = timezone_name
         self.timezone = ZoneInfo(timezone_name)
@@ -43,6 +46,30 @@ class Schedules:
                 request_id VARCHAR(100) PRIMARY KEY, user_id BIGINT NOT NULL,
                 schedule_id VARCHAR(16) NOT NULL
             )""")
+            q.execute("""CREATE TABLE IF NOT EXISTS schedule_upgrade_requests (
+                user_id BIGINT PRIMARY KEY, request_id VARCHAR(100) NOT NULL,
+                request_text TEXT NOT NULL, created_at VARCHAR(40) NOT NULL
+            )""")
+
+    def save_upgrade_request(self, user_id: int, request_id: str, text: str) -> None:
+        if not text.strip() or len(text) > 3000:
+            return
+        with self.db.transaction(write=True) as q:
+            q.execute(self.db.ignore_insert + " INTO schedule_upgrade_requests(user_id,request_id,request_text,created_at) VALUES (?, ?, ?, ?)",
+                      (user_id, request_id, text, datetime.now(timezone.utc).isoformat()))
+            q.execute("UPDATE schedule_upgrade_requests SET request_id=?,request_text=?,created_at=? WHERE user_id=?",
+                      (request_id, text, datetime.now(timezone.utc).isoformat(), user_id))
+
+    def upgrade_request(self, user_id: int) -> dict | None:
+        with self.db.transaction() as q:
+            other = linked_counterpart(q, user_id)
+            rows = q.execute("SELECT * FROM schedule_upgrade_requests WHERE user_id IN (?, ?)",
+                             (user_id, other if other is not None else user_id)).fetchall()
+            return dict(max(rows, key=lambda row: row["created_at"])) if rows else None
+
+    def clear_upgrade_request(self, user_id: int, request_id: str) -> None:
+        with self.db.transaction(write=True) as q:
+            q.execute("DELETE FROM schedule_upgrade_requests WHERE user_id=? AND request_id=?", (user_id, request_id))
 
     def add(self, user_id: int, chat_id: int, local_time: str, criteria: str,
             *, now: datetime | None = None, timezone_name: str | None = None,
@@ -168,8 +195,10 @@ class Schedules:
                 email_ok = (not self.require_verified_email or bool(verified and customer and
                             verified["email_key"] == (customer["email"] or "").strip().casefold() and
                             customer["registration_state"] == "complete"))
+                segment = active_segment(q, owner_id, now) if owner else None
+                plan = PLANS[segment["plan_code"]] if segment else active_plan(owner["plan_code"], expiry, now) if owner else PLANS["free"]
                 eligible = bool(customer and owner and email_ok and valid_email(customer["email"] or "") and
-                                active_plan(owner["plan_code"], expiry, now).scheduled_searches)
+                                plan.scheduled_searches)
                 q.execute("UPDATE schedules SET last_run_day=? WHERE schedule_id=?", (day, schedule_id))
                 if not eligible or blocked:
                     continue
@@ -186,7 +215,7 @@ class Schedules:
                     update["_channel"] = "website"
                 cursor = q.execute(self.db.ignore_insert + " INTO telegram_inbox(update_id, conversation, payload, state) "
                                    "VALUES (?, ?, ?, 'pending')", (
-                                       update_id, f"schedule-user:{owner_id}", json.dumps(update, ensure_ascii=False),
+                                       update_id, f"schedule-user:{owner_id}", json.dumps(queued_update(update), ensure_ascii=False),
                                    ))
                 queued += int(cursor.rowcount > 0)
         return queued

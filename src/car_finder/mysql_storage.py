@@ -6,7 +6,7 @@ from typing import Any
 
 from car_finder.database import Database
 from car_finder.sessions import replayable
-from car_finder.storage import WorkItem
+from car_finder.storage import WorkItem, queued_update
 
 
 def initialize_inbox_tables(database: Database) -> None:
@@ -61,7 +61,7 @@ class MySQLInbox:
                 chat, sender = message.get("chat") or {}, message.get("from") or {}
                 conversation = f"{chat.get('id')}:{sender.get('id')}"
                 q.execute("INSERT IGNORE INTO telegram_inbox(update_id, conversation, payload, state) VALUES (?, ?, ?, 'pending')",
-                          (update_id, conversation, json.dumps(update, ensure_ascii=False)))
+                          (update_id, conversation, json.dumps(queued_update(update), ensure_ascii=False)))
                 offset = max(offset, update_id + 1)
             q.execute("UPDATE bot_state SET value=? WHERE `key`='telegram_offset'", (offset,))
 

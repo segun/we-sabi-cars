@@ -15,7 +15,7 @@ from openai.types.responses.response_function_web_search import (
 from openai.types.responses.response_output_message import ResponseOutputMessage
 from openai.types.responses.response_output_text import ResponseOutputText
 
-from car_finder.agent import (CarFinderAgent, Listing, ListingLocation, ListingLocations, ScheduleInterpretation, SearchAnswer,
+from car_finder.agent import (CarFinderAgent, Listing, ScheduleInterpretation, SearchAnswer,
                               render_answer)
 from car_finder.accounts import Accounts
 from car_finder.app_logging import TRACE, LogStore, SharedLogHandler, reset_log_context, set_log_context
@@ -109,9 +109,6 @@ def configure_market_models(finder):
         finder.preferences.set_default_location(user, finder.preferences.locations(user)[0]["location_key"])
         finder.preferences.add_sites(user, ["jiji.ng"])
         finder.preferences.set_default_sites(user, True)
-    finder.location_agent.model = StaticModel(ListingLocations(locations=[
-        ListingLocation(url=url, location="Lagos, Nigeria") for url in URLS
-    ]), URLS, URLS)
 
 
 class AgentTests(unittest.IsolatedAsyncioTestCase):
@@ -136,30 +133,28 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             configure_market_models(finder)
             finder.criteria_agent.model = MeasuredModel("gpt-6-luna", finder.criteria_agent.model)
             finder.agent.model = MeasuredModel("gpt-6.2-sol", FakeModel())
-            finder.location_agent.model = MeasuredModel("gpt-6.2-sol", finder.location_agent.model)
             reply = await finder.run(10, 10, "Find a GLE 450 in Lagos")
 
             self.assertEqual(reply.outcome, "results")
             self.assertEqual((reply.usage.input_tokens, reply.usage.output_tokens, reply.usage.web_search_calls),
-                             (3000, 300, 2))
-            self.assertEqual(reply.usage.estimated_usd, Decimal("0.02615"))
+                             (2000, 200, 1))
+            self.assertEqual(reply.usage.estimated_usd, Decimal("0.01315"))
             self.assertEqual({(part.agent, part.model, part.calls) for part in reply.usage.components}, {
                 ("Car Finder search interpreter", "gpt-6-luna", 1),
                 ("Car Finder", "gpt-6.2-sol", 1),
-                ("Car Finder listing location verifier", "gpt-6.2-sol", 1),
             })
             analytics = Analytics(database)
             analytics.record(10, "request", "legacy", "results", reply.usage)
             self.assertEqual(analytics.report()["runs"], 1)
             self.assertEqual(analytics.report()["result_sets"], 1)
-            self.assertEqual(analytics.report()["estimated_usd"], Decimal("0.02615"))
+            self.assertEqual(analytics.report()["estimated_usd"], Decimal("0.01315"))
             breakdown = analytics.agent_breakdown()
-            self.assertEqual(len(breakdown), 3)
-            self.assertEqual(sum(row["input_tokens"] for row in breakdown), 3000)
+            self.assertEqual(len(breakdown), 2)
+            self.assertEqual(sum(row["input_tokens"] for row in breakdown), 2000)
             with database.transaction() as q:
                 self.assertEqual(q.execute("SELECT model FROM usage_events").fetchone()["model"], "mixed")
 
-    async def test_trace_records_search_steps_candidates_and_verification(self):
+    async def test_trace_records_search_steps_candidates_and_filtering(self):
         with TemporaryDirectory() as directory:
             database = Database(Path(directory) / "trace.db")
             store = LogStore(database)
@@ -183,8 +178,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Search criteria interpreted", messages)
                 self.assertIn("Web search action completed", messages)
                 self.assertIn("Marketplace search result", messages)
-                self.assertIn("Listing location verification results", messages)
-                self.assertIn("Search verification completed", messages)
+                self.assertIn("Search filtering completed", messages)
                 listing_event = next(row for row in logs if row["message"] == "Marketplace search result")
                 self.assertEqual(len(listing_event["details"]["listings"]), 5)
                 self.assertEqual(listing_event["user_id"], 10)
@@ -210,11 +204,14 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn(URL, first)
         self.assertIn("listing details need verification", second)
-        self.assertGreater(len(model.inputs[1]), len(model.inputs[0]))
+        self.assertEqual(len(model.inputs[1]), 1)
+        self.assertIn("Only below 90 million", str(model.inputs[1]))
+        self.assertNotIn(URL, str(model.inputs[1]))
         self.assertEqual(len(model.inputs[2]), len(model.inputs[0]))
         self.assertEqual(len(model.inputs[3]), len(model.inputs[0]))
         settings, tools = model.settings[0]
         self.assertIn("web_search_call.action.sources", settings.response_include)
+        self.assertEqual(settings.tool_choice, "required")
         self.assertTrue(any(type(tool).__name__ == "WebSearchTool" for tool in tools))
 
     async def test_agents_sdk_encodes_a_web_search_and_parses_the_response(self):
@@ -247,9 +244,13 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn(URL, result.text)
         self.assertEqual((result.usage.input_tokens, result.usage.output_tokens, result.usage.web_search_calls),
-                         (10, 10, 2))
+                         (10, 10, 1))
+        self.assertEqual(len(requests), 1)
         self.assertIn("web_search_call.action.sources", requests[0]["include"])
+        self.assertEqual(requests[0]["tool_choice"], "required")
         self.assertEqual(requests[0]["tools"][0]["type"], "web_search")
+        self.assertEqual(requests[0]["tools"][0]["search_content_types"], ["text"])
+        self.assertEqual(requests[0]["tools"][0]["search_context_size"], "high")
         self.assertEqual(requests[0]["tools"][0]["user_location"],
                          {"type": "approximate", "country": "NG", "city": "Lagos"})
 
@@ -292,9 +293,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Find a 2021 GLE 450", json.dumps(requests[0]["input"], ensure_ascii=False))
         self.assertIn("Is that time AM or PM?", json.dumps(requests[0]["input"], ensure_ascii=False))
 
-    def test_only_sourced_links_are_shown_and_duplicates_are_removed(self):
+    def test_unconfirmed_links_are_marked_and_duplicates_and_bad_urls_removed(self):
         answer = SearchAnswer(kind="results", message="Found them", listings=[
-            listing(), listing(URL + "?utm_source=example"), listing("https://other.example/fake"),
+            listing(), listing(URL + "?utm_source=example"), listing("https://other.example/car/2"),
             listing("https://jiji.ng@evil.example/fake"),
         ])
         response = {"output": [{"type": "web_search_call", "action": {
@@ -302,9 +303,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         }}]}
         text = render_answer(answer, [response])
         self.assertEqual(text.count("1. 2021 Mercedes-Benz GLE 450"), 1)
-        self.assertNotIn("other.example", text)
+        self.assertIn("https://other.example/car/2", text)
         self.assertNotIn("evil.example", text)
         self.assertIn("listing details need verification", text)
+        self.assertIn("Listing link not independently confirmed", text)
 
     def test_no_source_is_not_presented_as_a_listing(self):
         answer = SearchAnswer(kind="results", message="Found it", listings=[listing()])
@@ -320,7 +322,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         answer = SearchAnswer(kind="results", message="Found it", listings=[listing()])
         response = {"output": [{"type": "message", "content": [{"annotations": [
             {"type": "url_citation", "url": URL},
-        ]}]}]}
+        ]}]}, {"type": "web_search_call", "status": "completed"}]}
         text = render_answer(answer, [response])
         self.assertIn(URL, text)
         self.assertNotIn("Source was consulted", text)

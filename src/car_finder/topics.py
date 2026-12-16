@@ -35,22 +35,13 @@ _OTHER_PRICE_SUBJECT = re.compile(
     r"\b(?:price|cost)\s+of\s+(?!(?:it|this|that|these|those|them|the\s+(?:car|vehicle|listing))\b)\w+",
     re.IGNORECASE,
 )
-_KNOWN_LOCATION = (
-    r"(?:lagos|abuja|lekki|ikeja|ibadan|port\s+harcourt|london|dubai|benin\s+city|"
-    r"enugu|kano|kaduna|abeokuta|asaba|owerri|ogun|oyo|rivers|nigeria|nairobi|accra)"
-)
-_LOCATION = re.compile(
-    rf"^(?:(?:in|near|around)\s+)?{_KNOWN_LOCATION}"
-    rf"(?:(?:\s*,\s*|\s+){_KNOWN_LOCATION}){{0,2}}(?:\s+(?:only|please))?[.!]?$",
-    re.IGNORECASE,
-)
 _LOCATION_WORD = r"[^\W\d_]+(?:[.'’\-][^\W\d_]+)*\.?"
 _LOCATION_ANSWER = re.compile(
     rf"^{_LOCATION_WORD}(?:\s*(?:,|\s)\s*{_LOCATION_WORD}){{0,5}}[.!]?$", re.IGNORECASE,
 )
 _LOCATION_INTRO = re.compile(
     r"^(?:i\s+live\s+in|i(?:'m| am)\s+(?:based\s+)?(?:in|near|around)|"
-    r"(?:my\s+)?(?:city|location)\s+is|(?:search|look)\s+(?:in|near|around))\s+", re.IGNORECASE,
+    r"(?:my\s+)?(?:city|location)\s+is|(?:search|look)\s+(?:in|near|around)|in|near|around)\s+", re.IGNORECASE,
 )
 _LOCATION_BUDGET = re.compile(
     r"(?:[₦$£]\s*\d[\d,.]*\s*(?:million|thousand|m|k)?|"
@@ -102,8 +93,6 @@ def is_car_related(text: str, *, has_car_context: bool = False, awaiting_clarifi
     if _OFF_TOPIC.search(text) or _OTHER_PRICE_SUBJECT.search(text):
         return False
     if has_car_context and _FOLLOW_UP.search(text):
-        return True
-    if has_car_context and _LOCATION.fullmatch(text):
         return True
     if has_car_context:
         # A place can also change an existing search after results have been

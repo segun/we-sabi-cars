@@ -1,3 +1,4 @@
+from payment_fixtures import Provider, seed_legacy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,14 +37,14 @@ def comprehensive_response():
             "section_title": {"ownerships": [{}] * 7},
             "section_sales": {"salesHistoryRecords": [{"privateRawField": "x" * 5000}] * 50},
             "section_recalls": {"recallRecords": [{"details": "x" * 5000}] * 24},
-            "sharableReportLink": "https://goodcar.com/share/example-report",
+            "sharableReportLink": "https://goodcar.com/share-report/example-report",
         },
     }
 
 
 class GoodCarReportTests(unittest.TestCase):
     def test_live_response_shape_produces_compact_summary_with_the_issue_and_full_link(self):
-        result = render_goodcar_response(VIN, comprehensive_response())
+        result = render_goodcar_response(VIN, comprehensive_response(), report_url="https://nextline.chat/vin-report/token")
         self.assertTrue(result.has_report)
         self.assertIn("2003 Honda Accord", result)
         self.assertIn("November 19, 2026", result)
@@ -56,7 +57,8 @@ class GoodCarReportTests(unittest.TestCase):
         self.assertIn("Accidents: No records returned", result)
         self.assertIn("Junk/salvage: No records returned", result)
         self.assertIn("Recall records: 24 returned; open status not confirmed", result)
-        self.assertIn("https://goodcar.com/share/example-report", result)
+        self.assertIn("https://nextline.chat/vin-report/token", result)
+        self.assertNotIn("goodcar", result.lower())
         self.assertIn("Missing records do not prove a clean history", result)
         self.assertNotIn("remainingBalance", result)
         self.assertNotIn("privateRawField", result)
@@ -106,7 +108,7 @@ class GoodCarReportTests(unittest.TestCase):
         response["content"]["section_title_issues"]["problemCheckRows"] = [
             {"title": f"Issue {number}", "description": "Reported"} for number in range(8)
         ]
-        result = render_goodcar_response(VIN, response)
+        result = render_goodcar_response(VIN, response, report_url="https://nextline.chat/vin-report/token")
         self.assertIn("Issue 4", result)
         self.assertNotIn("Issue 7", result)
         self.assertIn("3 more; see the full report", result)
@@ -123,7 +125,7 @@ class GoodCarDeliveryTests(unittest.IsolatedAsyncioTestCase):
             accounts.get_or_create(42, 42)
             accounts.save_name(42, None)
             accounts.save_email(42, "customer@example.com")
-            accounts.set_plan(42, "tier1_weekly", datetime.now(timezone.utc) + timedelta(days=1))
+            Provider(accounts).pay(42, "vin_check")
             async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
                 checker = GoodCarClient(db, "test-key", client=http)
                 service = ConversationService(object(), accounts=accounts, vin_checker=checker)
@@ -131,7 +133,8 @@ class GoodCarDeliveryTests(unittest.IsolatedAsyncioTestCase):
                           "from": {"id": 42}, "text": f"/vin {VIN}"}}
                 _, delivery = await service.respond(update)
                 self.assertIn("Odometer Not Actual", delivery.text)
-                self.assertIn("https://goodcar.com/share/example-report", delivery.text)
+                self.assertIn("https://nextline.chat/vin-report/", delivery.text)
+                self.assertNotIn("goodcar", delivery.text.lower())
                 service.finish_delivery(delivery, delivered=True)
                 self.assertEqual(accounts.vin_used_today(42), 1)
 
@@ -145,7 +148,7 @@ class GoodCarDeliveryTests(unittest.IsolatedAsyncioTestCase):
             accounts.get_or_create(42, 42)
             accounts.save_name(42, None)
             accounts.save_email(42, "customer@example.com")
-            accounts.set_plan(42, "tier1_weekly", datetime.now(timezone.utc) + timedelta(days=1))
+            Provider(accounts).pay(42, "vin_check")
             async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
                 service = ConversationService(object(), accounts=accounts, vin_checker=GoodCarClient(db, "key", client=http))
                 update = {"update_id": 2, "message": {"chat": {"id": 42, "type": "private"},

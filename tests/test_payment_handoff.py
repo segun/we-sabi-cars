@@ -1,3 +1,4 @@
+from payment_fixtures import Provider
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -14,6 +15,8 @@ import uuid
 
 from car_finder.accounts import Accounts
 from car_finder.admin_web import AdminApplication
+from car_finder.agent import AgentReply
+from car_finder.analytics import RunUsage
 from car_finder.config import website_public_origin
 from car_finder.database import Database
 from car_finder.email_otp import EmailOTP
@@ -46,7 +49,6 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
         self.accounts = Accounts(self.db)
         self.store = WebsiteStore(self.db)
         self.management = Management(self.db)
-        self.management.save_payment_configuration({"ngn_bank": "Example Bank account 123"})
         self.accounts.get_or_create(42, 42)
         self.accounts.save_name(42, "Olu")
         self.accounts.save_email(42, "olu@example.com")
@@ -69,12 +71,56 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("expires in 10 minutes", message)
         self.assertEqual(self.management.payments(), [])
 
-        self.management.save_payment_configuration({"payment_method": "stars"})
-        _, message = await self.service.respond(telegram_update(4, "/pay"))
-        self.assertIn("/chat#pay=", message)
-        self.assertIn("/stars", message)
-        _, options = await self.service.respond(telegram_update(5, "/stars"))
-        self.assertIn("/stars_tier2_monthly", options)
+        for number, command in enumerate(("/stars", "/stars_tier2_monthly", "/plans", "/paid OLD 120", "/terms"), 4):
+            _, message = await self.service.respond(telegram_update(number, command))
+            self.assert_payment_link_for(message)
+            self.assertNotRegex(message, r"(?i)stars|bank|bachs|invoice|transfer|\$|₦|tier")
+
+    async def test_retired_replies_in_the_queue_become_website_links(self):
+        inbox = Inbox(self.path)
+        self.addCleanup(inbox.close)
+        bot = SimpleNamespace(send_message=AsyncMock())
+        for number, reply in enumerate((
+            "Transfer to:\nExample Bank\nUse this exact payment narration/reference: ABC",
+            json.dumps({"delivery_version": 1, "text": "Invoice 500", "invoice": {"amount": 500}}),
+        ), 1):
+            inbox.ingest([telegram_update(number, "/pay")])
+            inbox.claim()
+            inbox.prepare(number, reply)
+            task = asyncio.create_task(worker(inbox, self.service, bot))
+            try:
+                async with asyncio.timeout(4):
+                    while bot.send_message.await_count < number:
+                        await asyncio.sleep(.02)
+                message = bot.send_message.await_args.args[1]
+                self.assert_payment_link_for(message)
+                self.assertNotRegex(message, r"(?i)Example Bank|Invoice 500|Transfer to")
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_fair_use_pause_only_affects_manual_searches(self):
+        Provider(self.accounts).pay(42, "tier3_monthly")
+
+        class Search:
+            async def run(self, chat, user, text, *, before_search=None, session_key=None):
+                result = before_search() if before_search else None
+                return AgentReply(result or "No matches", "no_results", 0, RunUsage())
+
+        self.service.agent = Search()
+        until = datetime.now(timezone.utc) + timedelta(minutes=15)
+        with patch.object(self.accounts, "check_fair_use", side_effect=[(None, True), (until, False)]) as check:
+            prompt = "Find a 2021 Toyota Camry in Lagos"
+            _, warning = await self.service.respond(telegram_update(1, prompt))
+            self.assertIn("slow down", warning.text)
+            _, pause = await self.service.respond(telegram_update(2, prompt))
+            self.assertIn("paused until", pause.text)
+            _, scheduled = await self.service.respond(telegram_update(3, prompt) | {
+                "_scheduled": {"schedule_id": "test", "local_day": "2026-12-15"}})
+            self.assertIn("Scheduled search", scheduled.text)
+            self.assertIn("No matches", scheduled.text)
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(self.accounts.used_today(42), 0)
 
     async def test_missing_store_and_unverified_or_blocked_users_never_receive_a_link(self):
         no_store = ConversationService(object(), accounts=self.accounts, management=self.management)
@@ -101,16 +147,17 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.consume_payment_handoff(parsed.fragment[4:])["telegram_user_id"], user_id)
         self.assertIn("expires in 10 minutes", message)
 
-    async def test_paysupport_offers_the_link_and_still_sends_support_messages(self):
+    async def test_paysupport_handles_messages_without_checkout_in_telegram(self):
         _, help_text = await self.service.respond(telegram_update(11, "/paysupport"))
-        self.assertIn("send /paysupport followed by your question", help_text)
+        self.assertIn("/admin", help_text)
+        self.assertNotIn("transfer", help_text)
         self.assert_payment_link_for(help_text)
         self.assertEqual(self.management.messages(42), [])
 
         _, confirmation = await self.service.respond(telegram_update(12, "/paysupport My transfer is missing"))
         self.assertIn("sent to the administrator", confirmation)
         self.assertEqual(self.management.messages(42)[0]["body"], "My transfer is missing")
-        self.assert_payment_link_for(confirmation)
+        self.assertNotIn("checkout", confirmation)
 
     async def test_exhausted_free_search_and_vin_offer_payment_link(self):
         self.assertTrue(self.accounts.reserve_result(42, "search-used"))
@@ -124,27 +171,22 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
         checker = SimpleNamespace(check=AsyncMock(return_value="A history report"))
         self.service.vin_checker = checker
         _, vin = await self.service.respond(telegram_update(14, "/vin 1VXBR12EXCP901214"))
-        self.assertIn("VIN checks are available on paid plans", vin)
+        self.assertIn("no VIN checks remaining", vin)
         self.assert_payment_link_for(vin)
         checker.check.assert_not_awaited()
 
-    async def test_paid_limits_offer_link_and_explain_search_and_vin_renewal(self):
+    async def test_paid_plans_have_separate_vin_usage_and_share_the_same_link_flow(self):
         self.accounts.set_plan(42, "tier1_weekly", datetime.now(timezone.utc) + timedelta(days=2))
         for index in range(5):
             self.assertTrue(self.accounts.reserve_result(42, f"used-search-{index}"))
             self.accounts.finish_result(f"used-search-{index}", delivered=True)
-        for index in range(7):
-            self.assertTrue(self.accounts.reserve_vin(42, f"used-vin-{index}"))
-            self.accounts.finish_vin(f"used-vin-{index}", delivered=True)
         self.service.vin_checker = SimpleNamespace(check=AsyncMock(return_value="A history report"))
         _, denied = await self.service.respond(telegram_update(15, "Find a Toyota Camry in Lagos"))
         self.assertIn("daily limit", denied)
         self.assertIn("resets at midnight", denied)
-        self.assertIn("does not reset today's usage", denied)
         self.assert_payment_link_for(denied)
         _, denied = await self.service.respond(telegram_update(16, "/vin 1VXBR12EXCP901214"))
-        self.assertIn("allowance of 7 VIN checks", denied)
-        self.assertIn("same-plan renewal starts after your paid subscription ends", denied)
+        self.assertIn("no VIN checks remaining", denied)
         self.assertNotIn("midnight", denied)
         self.assert_payment_link_for(denied)
         self.service.vin_checker.check.assert_not_awaited()
@@ -153,12 +195,12 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
         for number, text in ((21, "/schedule 07:00 | Find a GLE 450 in Lagos"),
                              (22, "Find a GLE 450 every day at 7am")):
             _, denied = await self.service.respond(telegram_update(number, text))
-            self.assertIn("Tier 2 and Tier 3", denied)
+            self.assertIn("scheduled searches", denied)
             self.assert_payment_link_for(denied)
 
     async def test_unavailable_stars_offers_payment_link(self):
         _, message = await self.service.respond(telegram_update(24, "/stars"))
-        self.assertIn("Stars are not currently available", message)
+        self.assertNotIn("Stars", message)
         self.assert_payment_link_for(message)
 
     async def test_website_support_and_quota_offer_payment_in_the_current_chat(self):
@@ -167,19 +209,17 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.accounts.reserve_result(42, "already-used"))
         self.accounts.finish_result("already-used", delivered=True)
         self.service.vin_checker = SimpleNamespace(check=AsyncMock(return_value="A history report"))
-        for number, text in ((17, "/paysupport"), (18, "Find a Toyota Camry in Lagos"),
+        for number, text in ((17, "/plans"), (18, "Find a Toyota Camry in Lagos"),
                              (19, "/vin 1VXBR12EXCP901214"), (23, "/schedule 07:00 | Find a GLE in Lagos")):
             update = {**telegram_update(number, text, website_id), "_channel": "website"}
             _, message = await self.service.respond(update)
-            self.assertIn("Open your payment options: /pay", message)
+            self.assertIn("with /pay", message)
             self.assertNotIn("/chat#pay=", message)
 
     async def test_support_message_is_kept_when_payment_link_is_unavailable(self):
         with patch.object(self.store, "issue_payment_handoff", side_effect=RuntimeError("database error")):
-            with self.assertLogs("car_finder.service", level="WARNING"):
-                _, message = await self.service.respond(telegram_update(20, "/paysupport Please check my transfer"))
+            _, message = await self.service.respond(telegram_update(20, "/paysupport Please check my transfer"))
         self.assertIn("sent to the administrator", message)
-        self.assertIn("payment page is temporarily unavailable", message)
         self.assertEqual(self.management.messages(42)[0]["body"], "Please check my transfer")
 
     def test_tokens_are_hashed_single_use_and_expire(self):
@@ -240,7 +280,6 @@ class HandoffHTTPTests(unittest.IsolatedAsyncioTestCase):
         otp = EmailOTP(self.db, "test-otp-secret-" * 4, sender=lambda email, code: self.codes.append((email, code)))
         self.app = WebsiteApplication(self.db, secure_cookie=True, otp=otp)
         self.management = Management(self.db)
-        self.management.save_payment_configuration({"ngn_bank": "Example Bank account 123"})
         self.cookie = self.csrf = ""
         self.app.accounts.get_or_create(42, 42)
         self.app.accounts.save_name(42, "Olu")
@@ -252,7 +291,7 @@ class HandoffHTTPTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def request(self, method, path, data=None, *, cookie=None, csrf=None):
+    def request(self, method, path, data=None, *, cookie=None, csrf=None, signature=None):
         handler = WebsiteHandler.__new__(WebsiteHandler)
         handler.server = SimpleNamespace(application=self.app)
         handler.command, handler.path, handler.request_version = method, path, "HTTP/1.1"
@@ -260,7 +299,9 @@ class HandoffHTTPTests(unittest.IsolatedAsyncioTestCase):
         handler.headers = Message()
         handler.headers["Cookie"] = self.cookie if cookie is None else cookie
         handler.headers["X-CSRF-Token"] = self.csrf if csrf is None else csrf
-        payload = json.dumps(data).encode() if data is not None else b""
+        payload = data if isinstance(data, bytes) else json.dumps(data).encode() if data is not None else b""
+        for name, value in (signature or {}).items():
+            handler.headers[name] = value
         if data is not None:
             handler.headers["Content-Type"] = "application/json"
             handler.headers["Content-Length"] = str(len(payload))
@@ -272,7 +313,69 @@ class HandoffHTTPTests(unittest.IsolatedAsyncioTestCase):
         headers = dict(line.split(": ", 1) for line in lines[1:] if ": " in line)
         return status, headers, json.loads(body)
 
-    async def test_telegram_link_signs_in_queues_pay_and_preserves_subscription(self):
+    @patch("car_finder.login_attempts.time", return_value=1000.25)
+    def test_email_lock_persists_across_resends_sessions_and_payment_links(self, clock):
+        email = "olu@example.com"
+        token, user_id = self.app.store.sign_in_verified(email)
+        self.app.accounts.mark_verified_email(user_id, email, channel="website")
+        handoff = self.app.store.issue_payment_handoff(42)
+        start = "/api/auth/start"
+        verify = "/api/auth/verify"
+        with patch("car_finder.email_otp.datetime", wraps=datetime) as otp_clock:
+            otp_clock.now.return_value = datetime.now(timezone.utc)
+            _, _, body = self.request("POST", start, {"email": email})
+            challenge = body["challenge"]
+            wrong = {"challenge": challenge, "code": "incorrect"}
+            self.assertEqual(self.request("POST", verify, wrong)[0], 400)
+            self.assertEqual(self.request("POST", verify, wrong)[0], 400)
+            status, headers, body = self.request("POST", verify, wrong)
+            self.assertEqual((status, headers["Retry-After"]), (429, "300"))
+            self.assertIn("2 more failed attempts will permanently lock", body["error"])
+            self.assertEqual(self.request("POST", verify, {"challenge": challenge, "code": self.codes[-1][1]})[0], 429)
+            self.assertEqual(self.request("POST", start, {"email": email.upper()})[0], 429)
+            self.assertEqual(len(self.codes), 1)
+            self.assertEqual(self.request("POST", "/api/auth/handoff", {"token": handoff})[0], 429)
+            clock.return_value += 300
+            otp_clock.now.return_value += timedelta(minutes=5)
+            status, _, body = self.request("POST", start, {"email": email.upper()})
+            self.assertEqual(status, 200)
+            self.assertIn("2 more failed attempts", body["warning"])
+            fresh = body["challenge"]
+            status, _, body = self.request("POST", verify, {"challenge": fresh, "code": "incorrect"})
+            self.assertEqual(status, 400)
+            self.assertIn("One more failed attempt will permanently lock", body["error"])
+            otp_clock.now.return_value += timedelta(seconds=61)
+            status, _, body = self.request("POST", start, {"email": email})
+            self.assertEqual(status, 200)
+            self.assertIn("One more failed attempt", body["warning"])
+            fresh = body["challenge"]
+            status, headers, body = self.request("POST", verify, wrong)
+            self.assertEqual(status, 423)
+            self.assertIn("permanently locked", body["error"])
+            self.assertNotIn("Set-Cookie", headers)
+        clock.return_value += 365 * 86400
+        self.assertEqual(self.request("POST", start, {"email": email})[0], 423)
+        self.assertEqual(self.request("POST", verify, {"challenge": fresh, "code": self.codes[-1][1]})[0], 423)
+        self.assertEqual(self.request("POST", "/api/auth/handoff", {"token": handoff})[0], 423)
+        self.assertFalse(self.request("GET", "/api/session", cookie="wesabicars_chat=" + token)[2]["authenticated"])
+        with self.assertRaisesRegex(ValueError, "permanently locked"):
+            self.app.accounts.mark_verified_email(42, "renamed@example.com", channel="telegram")
+        self.assertEqual(self.request("POST", start, {"email": "different@example.com"})[0], 200)
+
+    async def test_payment_handoff_asks_for_a_missing_name_and_saves_it(self):
+        with self.db.transaction(write=True) as q:
+            q.execute("UPDATE customers SET full_name=NULL WHERE user_id=?", (42,))
+        handoff = self.app.store.issue_payment_handoff(42)
+        status, headers, result = self.request("POST", "/api/auth/handoff", {"token": handoff})
+        self.assertEqual(status, 200)
+        self.assertTrue(result["name_required"])
+        self.cookie, self.csrf = headers["Set-Cookie"].split(";", 1)[0], result["csrf"]
+        self.assertTrue(self.request("GET", "/api/session")[2]["name_required"])
+        self.assertEqual(self.request("POST", "/api/profile/name", {"name": "Olu Akintayo"})[0], 200)
+        self.assertEqual(self.app.accounts.get(42).full_name, "Olu Akintayo")
+        self.assertFalse(self.request("GET", "/api/session")[2]["name_required"])
+
+    async def test_telegram_sign_in_opens_website_checkout_and_verified_renewal_is_shared(self):
         self.app.accounts.set_plan(42, "tier2_monthly", datetime.now(timezone.utc) + timedelta(days=10))
         _, reply = await self.service.respond(telegram_update(1, "/pay"))
         token = next(part for part in reply.split() if part.startswith("https://")).split("#pay=", 1)[1]
@@ -289,40 +392,43 @@ class HandoffHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.app.accounts.linked_account(website_id), 42)
         self.assertEqual(self.app.accounts.get(website_id).plan.code, "tier2_monthly")
         self.assertEqual(self.request("GET", "/api/session")[2]["plan"], "Tier 2 monthly")
-        self.assertEqual(self.request("GET", "/api/messages")[2]["messages"][0]["text"], "/pay")
+        self.assertTrue(body["open_plans"])
+        self.assertEqual(self.request("GET", "/api/messages")[2]["messages"], [])
         self.assertEqual(self.request("POST", "/api/auth/handoff", {"token": token})[0], 400)
-
-        inbox = Inbox(self.path)
-        task = asyncio.create_task(worker(inbox, self.service, NoTelegram(), self.app.store))
-        try:
-            async with asyncio.timeout(5):
-                while len(self.app.store.messages(website_id)[0]) < 2:
-                    await asyncio.sleep(.03)
-            menu = self.app.store.messages(website_id)[0][-1]["text"]
-            self.assertIn("/pay_tier1_weekly_ngn — ₦25,000\n5 search results per day and 7 VIN checks per payment", menu)
-            self.assertIn("/pay_tier2_monthly_ngn — ₦250,000\n10 search results per day and 150 VIN checks per payment", menu)
-            status, _, _ = self.request("POST", "/api/messages", {"text": "/pay_tier1_weekly_ngn",
-                                                                      "message_id": str(uuid.uuid4())})
-            self.assertEqual(status, 202)
-            async with asyncio.timeout(5):
-                while len(self.app.store.messages(website_id)[0]) < 4:
-                    await asyncio.sleep(.03)
-            payment = self.management.payments()[0]
-            self.assertEqual(payment["user_id"], website_id)
-            self.assertIn(payment["reference"], self.app.store.messages(website_id)[0][-1]["text"])
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            inbox.close()
-        self.management.report_payment(website_id, payment["reference"], 25000)
-        sent = []
-        admin = AdminApplication(self.db, "owner", "long-test-password", sender=lambda token, chat, text: sent.append((chat, text)))
-        self.assertTrue(admin.review_payment(payment["reference"], approve=True))
-        self.assertEqual(self.app.accounts.get(42).plan.code, "tier1_weekly")
-        self.assertEqual(self.app.accounts.get(website_id).plan.code, "tier1_weekly")
-        self.assertEqual(sent[0][0], 42)
-        self.assertIn(payment["reference"], sent[0][1])
-        self.assertIn(payment["reference"], self.app.store.messages(website_id)[0][-1]["text"])
+        provider = Provider(self.app.accounts, app=self.app)
+        quote_path = "/api/checkout/quote"
+        buy = {"code":"tier1_weekly","amount":"0.01","product_id":"fake","user_id":99}
+        self.assertEqual(self.request("POST", quote_path, buy, cookie="")[0], 401)
+        self.assertEqual(self.request("POST", quote_path, buy, csrf="bad")[0], 403)
+        status, _, quote = self.request("POST", quote_path, buy)
+        self.assertEqual(status, 200)
+        self.assertEqual(quote["amount"], "5.00")
+        self.assertEqual(quote["kind"], "queued")
+        order_id = {"reference":quote["reference"]}
+        self.assertEqual(self.request("POST", "/api/checkout", order_id, csrf="bad")[0], 403)
+        status, _, order = self.request("POST", "/api/checkout", order_id)
+        self.assertEqual(status, 200)
+        url = "/api/orders/" + quote["reference"]
+        self.assertEqual(self.request("GET", url)[2]["status"], "pending")
+        self.assertFalse(self.app.accounts.upcoming_periods(42))
+        hook = "/api/bachs/webhook"
+        raw, signature = provider.signed(order)
+        self.assertEqual(self.request("POST", hook, raw, cookie="", signature={})[0], 400)
+        self.assertEqual(self.request("POST", hook, raw + b" ", cookie="", signature=signature)[0], 400)
+        self.assertEqual(self.request("POST", hook, raw, cookie="", signature=signature)[0], 503)
+        provider.complete(order)
+        for _ in range(2):
+            self.assertEqual(self.request("POST", hook, raw, cookie="", signature=signature)[0], 200)
+        self.assertEqual(self.request("GET", url)[2]["status"], "paid")
+        history = self.request("GET", "/api/orders")[2]
+        self.assertEqual(history["orders"][0]["status"], "paid")
+        self.assertNotIn("url", history["orders"][0])
+        self.assertEqual(history["plan"], "Tier 2 monthly")
+        self.assertEqual(self.app.accounts.get(website_id).plan.code, "tier2_monthly")
+        upcoming = self.app.accounts.upcoming_periods(42)
+        self.assertEqual([period["plan_code"] for period in upcoming], ["tier1_weekly"])
+        self.assertEqual(self.app.accounts.get(42, upcoming[0]["starts_at"]).plan.code, "tier1_weekly")
+        self.assertEqual(self.management.messages(42), [])
 
     async def test_different_signed_in_account_does_not_consume_or_replace_the_link(self):
         browser_token, other = self.app.store.sign_in_verified("other@example.com")
@@ -372,35 +478,19 @@ class HandoffHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.app.accounts.get(42).email, "new@example.com")
         self.assertTrue(self.app.accounts.email_verified(42, "new@example.com"))
 
-    async def test_queue_failure_still_signs_in_with_an_actionable_message(self):
+    async def test_handoff_does_not_depend_on_chat_workers(self):
         handoff = self.app.store.issue_payment_handoff(42)
-        with patch.object(self.app.store, "enqueue", side_effect=RuntimeError("queue unavailable")):
-            with self.assertLogs("car_finder.website", level="WARNING"):
-                status, headers, body = self.request("POST", "/api/auth/handoff", {"token": handoff})
+        with patch.object(self.app.store, "enqueue", side_effect=AssertionError("unexpected job")):
+            status, _, body = self.request("POST", "/api/auth/handoff", {"token": handoff})
         self.assertEqual(status, 200)
-        self.assertIn("Send /pay", body["notice"])
-        self.cookie = headers["Set-Cookie"].split(";", 1)[0]
-        self.assertTrue(self.request("GET", "/api/session")[2]["authenticated"])
+        self.assertTrue(body["open_plans"])
 
-    async def test_failed_telegram_notification_does_not_hide_website_delivery(self):
+    async def test_unconfigured_checkout_is_disabled(self):
         handoff = self.app.store.issue_payment_handoff(42)
-        status, headers, _ = self.request("POST", "/api/auth/handoff", {"token": handoff})
-        self.assertEqual(status, 200)
-        website_token = headers["Set-Cookie"].split(";", 1)[0].split("=", 1)[1]
-        website_id = self.app.store.session(website_token)["user_id"]
-        payment = self.management.create_payment(website_id, "tier1_weekly", "NGN", "website:test", channel="website")
-        self.management.report_payment(website_id, payment["reference"], 25000)
-
-        def fail_telegram(*_):
-            raise TelegramError("sendMessage", 403)
-
-        admin = AdminApplication(self.db, "owner", "long-test-password", sender=fail_telegram)
-        with self.assertLogs("car_finder.admin_web", level="WARNING"):
-            self.assertFalse(admin.review_payment(payment["reference"], approve=False))
-        messages = self.app.store.messages(website_id)[0]
-        self.assertIn("was rejected", messages[-1]["text"])
-        self.assertEqual(self.management.messages(42)[0]["status"], "failed")
-        self.assertEqual(self.management.payments()[0]["status"], "rejected")
+        status, headers, result = self.request("POST", "/api/auth/handoff", {"token": handoff})
+        self.cookie, self.csrf = headers["Set-Cookie"].split(";", 1)[0], result["csrf"]
+        self.assertEqual(self.request("POST", "/api/checkout/quote", {"code":"tier1_weekly"})[0], 503)
+        self.assertEqual(self.management.payments(), [])
 
 
 if __name__ == "__main__":

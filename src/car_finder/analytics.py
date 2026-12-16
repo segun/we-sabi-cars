@@ -7,7 +7,8 @@ import uuid
 
 from car_finder.database import Database
 from car_finder.account_links import initialize_links
-from car_finder.plans import active_plan
+from car_finder.plans import PLANS, active_plan
+from car_finder.subscription_upgrades import active_segment, initialize_subscriptions
 from car_finder.usage_tracking import UsageTracking
 
 
@@ -110,6 +111,7 @@ class Analytics:
     def __init__(self, database: Database):
         self.db = database
         initialize_links(database)
+        initialize_subscriptions(database)
         with database.transaction(write=True) as q:
             index = ", INDEX usage_occurred_at (occurred_at)" if database.mysql else ""
             q.execute(f"""CREATE TABLE IF NOT EXISTS usage_events (
@@ -191,9 +193,11 @@ class Analytics:
                              "e.web_search_calls, e.estimated_usd FROM usage_events e "
                              "LEFT JOIN customer_identity_links l ON l.website_user_id=e.user_id "
                              "WHERE e.occurred_at>=?", (since,)).fetchall()
-            accounts = q.execute("SELECT c.registration_state, c.plan_code, c.plan_expires_at FROM customers c "
+            accounts = q.execute("SELECT c.user_id, c.registration_state, c.plan_code, c.plan_expires_at FROM customers c "
                                  "LEFT JOIN customer_identity_links l ON l.website_user_id=c.user_id "
                                  "WHERE l.website_user_id IS NULL").fetchall()
+            now = datetime.now(timezone.utc)
+            active_segments = {account["user_id"]: active_segment(q, account["user_id"], now) for account in accounts}
         known = [Decimal(row["estimated_usd"]) for row in rows if row["estimated_usd"] is not None]
         result_sets = sum(row["outcome"] == "results" for row in rows)
         plan_counts: dict[str, int] = {}
@@ -201,7 +205,8 @@ class Analytics:
             if account["registration_state"] != "complete":
                 continue
             expiry = datetime.fromisoformat(account["plan_expires_at"]) if account["plan_expires_at"] else None
-            plan = active_plan(account["plan_code"], expiry)
+            segment = active_segments[account["user_id"]]
+            plan = PLANS[segment["plan_code"]] if segment else active_plan(account["plan_code"], expiry)
             plan_counts[plan.code] = plan_counts.get(plan.code, 0) + 1
         return {
             "runs": len(rows), "users": len({row["customer_id"] for row in rows}),
